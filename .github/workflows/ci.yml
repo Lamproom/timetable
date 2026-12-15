@@ -75,7 +75,7 @@ jobs:
       # for the rest of the job.
       - name: Linux libraries
         if: runner.os == 'Linux'
-        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.1
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.1
       - name: Build
         run: cargo build --workspace --locked
       - name: Test

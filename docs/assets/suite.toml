@@ -3,7 +3,7 @@
 # hero), so a change here reaches that README on its next build.
 
 name = "Timetable"
-repo = "https://github.com/NathanielInman/timetable"
+repo = "https://github.com/Lamproom/timetable"
 language = "Rust"
 # Its module in packages/waybar/.config/waybar/config.jsonc.
 module = "custom/timetable"
@@ -27,7 +27,7 @@ stow = "timetable"
 # Install from a clean Arch machine, run in order.
 install = [
   "sudo pacman -S --needed gtk4 gtk4-layer-shell",
-  "git clone https://github.com/NathanielInman/timetable.git ~/Sites/timetable",
+  "git clone https://github.com/Lamproom/timetable.git ~/Sites/timetable",
   "cd ~/Sites/timetable && cargo build --release",
   "install -Dm755 target/release/timetable target/release/timetable-board -t ~/.local/bin/",
   "broker set TIMETABLE_ICAL_URL --public --desc \"Google Calendar secret iCal address for Timetable\"",

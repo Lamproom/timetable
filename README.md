@@ -15,17 +15,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NathanielInman/timetable/actions/workflows/ci.yml"><img src="https://github.com/NathanielInman/timetable/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/NathanielInman/timetable/releases/latest"><img src="https://img.shields.io/github/v/release/NathanielInman/timetable?color=88c0d0&amp;label=release" alt="Latest release"></a>
+  <a href="https://github.com/Lamproom/timetable/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/timetable/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/timetable/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/timetable?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.4)-ebcb8b" alt="Early, version 0.4">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
 A timetable is the board on the platform that says what leaves next and
-when. [Switchyard](https://github.com/NathanielInman/switchyard) dispatches
-your work, [Roundhouse](https://github.com/NathanielInman/roundhouse) says
-whether the machine is fit to run it, [Tannoy](https://github.com/NathanielInman/tannoy)
+when. [Switchyard](https://github.com/Lamproom/switchyard) dispatches
+your work, [Roundhouse](https://github.com/Lamproom/roundhouse) says
+whether the machine is fit to run it, [Tannoy](https://github.com/Lamproom/tannoy)
 tells you what is playing, and Timetable tells you where you need to be.
 
 ## Why
@@ -66,7 +66,7 @@ minute late. Timetable replaces both scripts and makes that hunt one click.
 - **Your calendar, no OAuth app.** Timetable reads Google Calendar's secret
   iCal address (or any iCal feed, or a file). It keeps the address in memory
   only, never in a log, cache or error message, and it can come from
-  [broker](https://github.com/NathanielInman/credential-broker) instead of
+  [broker](https://github.com/Lamproom/credential-broker) instead of
   a config file.
 
 ## What's in the drawer
@@ -118,7 +118,7 @@ shows is the day the month outlines.
 
 Timetable is at 0.4. It runs on Linux with Wayland, and Hyprland gets the
 exact-icon anchoring and the workspace switch. Packages come later; for now
-grab a tarball from the [releases](https://github.com/NathanielInman/timetable/releases)
+grab a tarball from the [releases](https://github.com/Lamproom/timetable/releases)
 (it needs glibc 2.39 or newer, GTK 4.12 or newer and gtk4-layer-shell) or
 build from source with git and Rust 1.92 or newer:
 
@@ -126,7 +126,7 @@ build from source with git and Rust 1.92 or newer:
 # Arch: the drawer's libraries, for the tarball too
 sudo pacman -S --needed gtk4 gtk4-layer-shell
 
-git clone https://github.com/NathanielInman/timetable
+git clone https://github.com/Lamproom/timetable
 cd timetable
 cargo build --release
 install -Dm755 target/release/timetable target/release/timetable-board -t ~/.local/bin/
@@ -171,7 +171,7 @@ for my calendars**, and copy **Secret address in iCal format** from
 **Integrate calendar**. Anyone with that address can read your calendar, so
 treat it like a password.
 
-With [broker](https://github.com/NathanielInman/credential-broker), store it
+With [broker](https://github.com/Lamproom/credential-broker), store it
 in the public tier (no hardware touch, since the daemon reads it at start)
 and tell Timetable to ask for it:
 
@@ -380,11 +380,11 @@ Edits to either stylesheet show as soon as you save, without a restart.
 ## Siblings
 
 Timetable is the fifth of a family, each one module in the bar you already
-have: [Switchyard](https://github.com/NathanielInman/switchyard) (builds and
-launches), [Roundhouse](https://github.com/NathanielInman/roundhouse) (the
-machine), [Tannoy](https://github.com/NathanielInman/tannoy) (now playing)
+have: [Switchyard](https://github.com/Lamproom/switchyard) (builds and
+launches), [Roundhouse](https://github.com/Lamproom/roundhouse) (the
+machine), [Tannoy](https://github.com/Lamproom/tannoy) (now playing)
 and Signal Box (credentials, part of
-[broker](https://github.com/NathanielInman/credential-broker)). They share
+[broker](https://github.com/Lamproom/credential-broker)). They share
 `bar-anchor`, so every drawer opens from its own icon with the same motion,
 look and keys, and the same `Anchor` JSON. None of them needs the others.
 
