@@ -2,8 +2,8 @@
 """Writes docs/assets/hero.svg: the README's animated hero.
 
 A 17 second loop on the suite's desk, the same Tuesday afternoon every
-Lamproom hero shows, under the real waybar. The clock says free until
-15:00, then names the next meeting: Standup in 27m. A click opens the
+Lamproom hero shows, under the real waybar. The clock names the next
+meeting, Standup in 28m, then ticks to 27m. A click opens the
 Timetable drawer out of it: Chicago, EET and GMT side by side, Standup next
 with Join on workspace 2, the day strip with its free gaps and the now line,
 the rest of today and a focus block sized to the gap. The arrow beside the
@@ -729,8 +729,8 @@ STILL = 3.0  # reduced motion: the drawer open on today
 
 # The README's alt text says the same.
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, whose purple clock says free until 15:00, then names "
-    "the next meeting: Standup in 27m. A click opens the wide Timetable drawer out of the clock, with Day and Month "
+    "A dark desktop under a floating waybar of frosted pills, whose purple clock names the next meeting, Standup "
+    "in 28m, then ticks to 27m. A click opens the wide Timetable drawer out of the clock, with Day and Month "
     "tabs: Chicago, EET and GMT side by side, Standup next with Join on workspace 2 and Copy link, the day strip "
     "with every hour ruled, its events, dashed free gaps that say how long they are and a red now line tagged "
     "14:33, the rest of today under it, and a focus block sized to the 25 minutes before Standup. The arrow beside "
@@ -743,7 +743,7 @@ ALT = (
 
 hero = kit.Hero(T, STILL, ALT, changes={
     "custom/timetable": [(NAMES, "next"), (CLICK_FOCUS + LAG, "focus"), (SOON, "soon"), (STARTS, "now"),
-                         (RESET, "free")],
+                         (RESET, "upcoming")],
 })
 # The camera: the drawer is 1152 px wide, so the view is the bar's right
 # 1200 px, cut in the gap left of the media pill. The month is taller than
