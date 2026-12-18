@@ -117,3 +117,17 @@ what a port still owes; CI and the pre-push hook hold it to `platforms`.
 - A test that needs something one platform has (a Linux-only binary, Unix
   socket behavior, a POSIX shell, a path layout) is gated with `#[cfg(...)]`
   or skips elsewhere.
+
+## The installed copy
+
+This desk runs the released package, `lamproom-timetable-bin` from
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
+release is published:
+
+```sh
+gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
+paru -Sy --pkgbuilds && paru -S lamproom-timetable-bin
+```
+
+Never copy a build into `~/.local/bin`: a shell would find that one and the
+bar the other. Test a build from `target/`, isolated as above.

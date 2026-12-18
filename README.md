@@ -118,8 +118,15 @@ shows is the day the month outlines.
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-timetable-bin
+timetable doctor
+```
+
 Timetable is at 0.4. It runs on Linux with Wayland, and Hyprland gets the
-exact-icon anchoring and the workspace switch. Packages come later; for now
+exact-icon anchoring and the workspace switch. Elsewhere,
 grab a tarball from the [releases](https://github.com/Lamproom/timetable/releases)
 (it needs glibc 2.39 or newer, GTK 4.12 or newer and gtk4-layer-shell) or
 build from source with git and Rust 1.92 or newer:
