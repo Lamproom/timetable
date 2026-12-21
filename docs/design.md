@@ -27,7 +27,9 @@ the spec.
   and swaync/Telegraph still decides global do not disturb, while Timetable
   itself supports `calendar.away` and timed `timetable quiet` so work
   calendars can stay silent without muting unrelated desktop alerts.
-- **One calendar.** One feed (or file) per daemon.
+- **One primary calendar.** One main agenda feed (or file) per daemon, plus
+  optional `[[calendar.away_feeds]]` watched strictly for matching away
+  events.
 
 ## Architecture
 
@@ -342,6 +344,19 @@ requests (explicit event keys still work), and shows `quiet` in the bar
 (with class `away` and the event title when automatic). A running focus
 block still shows its countdown over `quiet`.
 
+`[[calendar.away_feeds]]` watches additional calendars (for example a
+shared team PTO calendar) strictly for events whose title contains one
+of its `match` substrings (any case). Unlike `calendar.away`, it does
+not filter on external organizer, because events on a shared calendar
+are often created by HR or a teammate. Non-matching events from those
+feeds are ignored and never appear in the agenda; matched events are
+marked `away` and `own` with UIDs prefixed `away-<index>:` so they never
+collide with the primary calendar or open a wrong Google Calendar event
+page (clicking opens that day instead). A failed read on an away feed
+keeps its previously matched events and reports a warning so a transient
+blip does not un-quiet an active vacation. `timetable doctor` checks
+each away feed's location without printing its address.
+
 `timetable quiet [on|off|auto|toggle|status] [--for SPAN | --until WHEN]`
 sets manual quiet or overrides an active away event. State persists in
 `quiet.json` as `{"mode":"on","until":...}` or
@@ -647,6 +662,7 @@ Unix seconds. It never contains the address.
 | `calendar.future_days` | `14` | Days ahead in the agenda |
 | `calendar.own_time` | `[]` | Titles that are your own time even with guests (`["Lunch"]`), any case, anywhere in the title |
 | `calendar.away` | `[]` | Titles of events you own that quiet Timetable while running (`["PTO", "OOO", "Vacation"]`), any case, anywhere in the title |
+| `calendar.away_feeds` | `[]` | Extra calendars `[{ url_command \| url \| file, match = [...] }]` watched only for matching away events (external organizers allowed); non-matching events stay hidden |
 | `calendar.week_start` | `"sunday"` | The month's first column: `sunday` or `monday` |
 | `clock.format` | `"%a %b %-d  %H:%M"` | The bar clock, chrono strftime |
 | `clock.zone` | `""` | Your IANA zone; empty reads `TZ`, then `/etc/localtime` |

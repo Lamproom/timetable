@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/Lamproom/timetable/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/timetable/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/timetable/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/timetable?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.5)-ebcb8b" alt="Early, version 0.5">
+  <img src="https://img.shields.io/badge/status-early%20(0.6)-ebcb8b" alt="Early, version 0.6">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -65,7 +65,10 @@ minute late. Timetable replaces both scripts and makes that hunt one click.
 - **Quiet on vacation.** Put substrings like `away = ["PTO", "OOO", "Vacation"]`
   under `[calendar]` and owned events matching them silence reminders,
   keep the bar calm, and stop meetings from cutting focus blocks short
-  (with a one-click override in the drawer). `timetable quiet --for 2h`
+  (with a one-click override in the drawer). If your PTO lives on a
+  separate shared calendar, add a `[[calendar.away_feeds]]` entry so
+  only matching events are pulled in and teammates' time off stays out
+  of your agenda. `timetable quiet --for 2h`
   or `--until 2027-01-04` pauses things manually and resumes on its own.
 - **Reminders at 5 and 1 minutes**, once per meeting, through
   `notify-send`, with a Join button. swaync's do not disturb silences them
@@ -130,7 +133,7 @@ paru -Sy --pkgbuilds && paru -S lamproom-timetable-bin
 timetable doctor
 ```
 
-Timetable is at 0.5. It runs on Linux with Wayland, and Hyprland gets the
+Timetable is at 0.6. It runs on Linux with Wayland, and Hyprland gets the
 exact-icon anchoring and the workspace switch. Elsewhere,
 grab a tarball from the [releases](https://github.com/Lamproom/timetable/releases)
 (it needs glibc 2.39 or newer, GTK 4.12 or newer and gtk4-layer-shell) or
@@ -324,6 +327,11 @@ future_days = 14       # to this many days ahead
 week_start = "sunday"  # the month's first column: "sunday" or "monday"
 own_time = []          # titles that are your own time even with guests, e.g. ["Lunch"]
 away = []              # owned titles that quiet Timetable while running, e.g. ["PTO", "OOO", "Vacation"]
+
+# Watch a separate shared PTO calendar only for your own away events:
+# [[calendar.away_feeds]]
+# url_command = "broker get TIMETABLE_PTO_URL"   # or url = "" or file = ""
+# match = ["Nate PTO"]
 
 [clock]
 format = "%a %b %-d  %H:%M"   # chrono strftime
