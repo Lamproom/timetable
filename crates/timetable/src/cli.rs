@@ -781,6 +781,26 @@ fn check_board(d: &mut Doctor) {
     }
 }
 
+fn describe_location(loc: &fetch::Location, src: Source) -> String {
+    match (loc, src) {
+        (fetch::Location::File(p), _) => format!("file {}", p.display()),
+        (fetch::Location::Url(u), Source::Command) => format!(
+            "url_command gives an {} address{}",
+            if u.starts_with("https://") {
+                "https"
+            } else {
+                "http"
+            },
+            if u.contains("calendar.google.com") {
+                " for Google Calendar"
+            } else {
+                ""
+            }
+        ),
+        (fetch::Location::Url(_), _) => "url".into(),
+    }
+}
+
 fn doctor() -> Result<i32> {
     let mut d = Doctor::default();
     let (cfg, err) = Config::load();
@@ -804,23 +824,7 @@ fn doctor() -> Result<i32> {
         src => match fetch::locate(&cfg) {
             Ok(loc) => {
                 let owner = fetch::owner(&cfg, &loc).is_some();
-                let what = match (&loc, src) {
-                    (fetch::Location::File(p), _) => format!("file {}", p.display()),
-                    (fetch::Location::Url(u), Source::Command) => format!(
-                        "url_command gives an {} address{}",
-                        if u.starts_with("https://") {
-                            "https"
-                        } else {
-                            "http"
-                        },
-                        if u.contains("calendar.google.com") {
-                            " for Google Calendar"
-                        } else {
-                            ""
-                        }
-                    ),
-                    (fetch::Location::Url(_), _) => "url".into(),
-                };
+                let what = describe_location(&loc, src);
                 d.check(
                     Some(true),
                     "calendar",
@@ -838,6 +842,23 @@ fn doctor() -> Result<i32> {
                 d.check(Some(false), "calendar", &format!("{e:#}"));
             }
         },
+    }
+    for (i, af) in cfg.calendar.away_feeds.iter().enumerate() {
+        let label = format!("away feed {}", i + 1);
+        let src = fetch::source_of(&af.file, &af.url, &af.url_command);
+        match fetch::locate_feed(&af.file, &af.url, &af.url_command) {
+            Ok(loc) => {
+                let what = describe_location(&loc, src);
+                d.check(
+                    Some(true),
+                    &label,
+                    &format!("{what}; matching {}", af.titles.join(", ")),
+                );
+            }
+            Err(e) => {
+                d.check(Some(false), &label, &format!("{e:#}"));
+            }
+        }
     }
     let alive = timetable_core::transport::daemon_alive();
     if alive {

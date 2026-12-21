@@ -53,6 +53,10 @@ struct State {
     cached: bool,
     /// The address `url_command` printed, kept until it stops working.
     location: Option<Location>,
+    /// Locations, parsed feeds, and matched events for `calendar.away_feeds`.
+    away_locations: Vec<Option<Location>>,
+    away_feeds: Vec<Option<Arc<ical::Feed>>>,
+    away_events: Vec<Vec<Event>>,
     focus: Option<Focus>,
     /// Manual quiet state or away override.
     quiet: Quiet,
@@ -338,6 +342,88 @@ fn same_calendar(st: &State, cfg: &Config) -> bool {
     st.cfg.calendar == cfg.calendar && st.cfg.clock.zone == cfg.clock.zone
 }
 
+/// Reads every configured `calendar.away_feeds` entry, keeping only matched
+/// away events. A failed read keeps the previous matched events for that feed
+/// so a transient blip does not un-quiet an active vacation.
+fn fetch_away_feeds(
+    d: &Shared,
+    cfg: &Config,
+    zone: chrono_tz::Tz,
+    from: i64,
+    to: i64,
+    timeout: Duration,
+) -> (Vec<Event>, Vec<String>) {
+    let count = cfg.calendar.away_feeds.len();
+    if count == 0 {
+        let mut st = d.lock();
+        if same_calendar(&st, cfg) {
+            st.away_locations.clear();
+            st.away_feeds.clear();
+            st.away_events.clear();
+        }
+        return (vec![], vec![]);
+    }
+    let (mut locs, mut feeds, mut prev_events) = {
+        let st = d.lock();
+        let mut locs = st.away_locations.clone();
+        let mut feeds = st.away_feeds.clone();
+        let mut evs = st.away_events.clone();
+        locs.resize(count, None);
+        feeds.resize(count, None);
+        evs.resize(count, vec![]);
+        (locs, feeds, evs)
+    };
+    let mut merged = vec![];
+    let mut warnings = vec![];
+    for (i, af) in cfg.calendar.away_feeds.iter().enumerate() {
+        let src = fetch::source_of(&af.file, &af.url, &af.url_command);
+        let loc = match locs[i].clone().filter(|_| src == Source::Command) {
+            Some(l) => l,
+            None => match fetch::locate_feed(&af.file, &af.url, &af.url_command) {
+                Ok(l) => {
+                    if src == Source::Command {
+                        locs[i] = Some(l.clone());
+                    }
+                    l
+                }
+                Err(e) => {
+                    warnings.push(format!("away feed {}: {e:#}", i + 1));
+                    merged.extend(prev_events[i].iter().cloned());
+                    continue;
+                }
+            },
+        };
+        match fetch::read(&loc, timeout) {
+            Ok(text) => {
+                let feed = ical::parse(&text, None);
+                drop(text);
+                let x = expand::expand_away_feed(&feed, zone, from, to, &af.titles, i);
+                for w in expand::warnings(&feed, &x) {
+                    warnings.push(format!("away feed {}: {w}", i + 1));
+                }
+                merged.extend(x.events.iter().cloned());
+                prev_events[i] = x.events;
+                feeds[i] = Some(Arc::new(feed));
+            }
+            Err(e) => {
+                eprintln!("timetable: away feed {} fetch failed: {e}", i + 1);
+                warnings.push(format!("away feed {}: {}", i + 1, e.message));
+                if e.auth {
+                    locs[i] = None;
+                }
+                merged.extend(prev_events[i].iter().cloned());
+            }
+        }
+    }
+    let mut st = d.lock();
+    if same_calendar(&st, cfg) {
+        st.away_locations = locs;
+        st.away_feeds = feeds;
+        st.away_events = prev_events;
+    }
+    (merged, warnings)
+}
+
 /// One fetch, run on the fetcher thread without the lock.
 fn fetch_once(d: &Shared) {
     let (cfg, known) = {
@@ -363,6 +449,9 @@ fn fetch_once(d: &Shared) {
         st.fetched_at = None;
         st.error = None;
         st.location = None;
+        st.away_locations.clear();
+        st.away_feeds.clear();
+        st.away_events.clear();
         st.backoff = 0;
         finish(&mut st);
         return;
@@ -405,7 +494,16 @@ fn fetch_once(d: &Shared) {
                 expand::window(n, zone, cfg.calendar.past_days, cfg.calendar.future_days);
             let mut x = expand::expand_with(&feed, zone, from, to, &cfg.calendar.away);
             agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
-            let warnings = expand::warnings(&feed, &x);
+            let mut warnings = expand::warnings(&feed, &x);
+            let (away_events, away_warnings) = fetch_away_feeds(d, &cfg, zone, from, to, timeout);
+            if !away_events.is_empty() {
+                x.events.extend(away_events);
+                x.events.sort_by(|a, b| {
+                    (a.start, !a.all_day, &a.title, &a.uid)
+                        .cmp(&(b.start, !b.all_day, &b.title, &b.uid))
+                });
+            }
+            warnings.extend(away_warnings);
             eprintln!(
                 "timetable: read {} events, {} in the window, in {:.1} s{}",
                 feed.events.len(),
@@ -663,6 +761,9 @@ fn tick(d: &Shared, watch: &mut Watch) {
             st.cfg_error = None;
             if source_changed {
                 st.location = None;
+                st.away_locations.clear();
+                st.away_feeds.clear();
+                st.away_events.clear();
                 st.backoff = 0;
                 st.fetch_now = true;
                 d.fetch.notify_all();
@@ -1008,7 +1109,7 @@ fn range(d: &Shared, from: i64, to: i64) -> Reply {
     if to <= from || to - from > RANGE_MAX {
         return Reply::err("a range runs forward and covers at most 100 days");
     }
-    let (feed, cfg, held) = {
+    let (feed, away_feeds, cfg, held) = {
         let st = d.lock();
         let held = match st.feed {
             Some(_) => vec![],
@@ -1021,12 +1122,29 @@ fn range(d: &Shared, from: i64, to: i64) -> Reply {
                 .cloned()
                 .collect(),
         };
-        (st.feed.clone(), st.cfg.clone(), held)
+        (st.feed.clone(), st.away_feeds.clone(), st.cfg.clone(), held)
     };
     let events = match feed {
         Some(feed) => {
-            let mut x = expand::expand_with(&feed, cfg.local_zone(), from, to, &cfg.calendar.away);
+            let zone = cfg.local_zone();
+            let mut x = expand::expand_with(&feed, zone, from, to, &cfg.calendar.away);
             agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
+            let mut added = false;
+            for (i, af) in away_feeds.into_iter().enumerate() {
+                if let (Some(af), Some(ac)) = (af, cfg.calendar.away_feeds.get(i)) {
+                    let ax = expand::expand_away_feed(&af, zone, from, to, &ac.titles, i);
+                    if !ax.events.is_empty() {
+                        x.events.extend(ax.events);
+                        added = true;
+                    }
+                }
+            }
+            if added {
+                x.events.sort_by(|a, b| {
+                    (a.start, !a.all_day, &a.title, &a.uid)
+                        .cmp(&(b.start, !b.all_day, &b.title, &b.uid))
+                });
+            }
             x.events
         }
         None => held,
@@ -1156,6 +1274,7 @@ fn handle(d: Shared, stream: Stream) {
                 st.fetch_now = true;
                 // A refresh also asks the command for the address again.
                 st.location = None;
+                st.away_locations.clear();
                 st.backoff = 0;
                 d.fetch.notify_all();
                 Reply::ok()
@@ -1232,6 +1351,9 @@ pub fn run() -> Result<i32> {
         error: None,
         cached: false,
         location: None,
+        away_locations: vec![],
+        away_feeds: vec![],
+        away_events: vec![],
         focus,
         quiet,
         reminded: load_reminded(),
