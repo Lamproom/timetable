@@ -1,16 +1,18 @@
 //! The waybar line: what is next, then the clock. The first class is the
-//! state (`free`, `next`, `soon`, `now`, `in`, `own`, `focus`, `offline`);
-//! `pulse` joins `now` for an animation, `stale` means the calendar has not
-//! been read for a while and the agenda may be out of date, and
+//! state (`free`, `next`, `soon`, `now`, `in`, `own`, `focus`, `quiet`,
+//! `offline`); `away` joins `quiet` when triggered by a `calendar.away`
+//! event, `pulse` joins `now` for an animation, `stale` means the calendar
+//! has not been read for a while and the agenda may be out of date, and
 //! `config-error` that the config file cannot be read.
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use timetable_core::agenda::{self, State};
+use timetable_core::agenda::{self, QuietReason, State};
 use timetable_core::config::Config;
 use timetable_core::links;
-use timetable_core::model::{Event, Snapshot, Source};
+use timetable_core::model::{Event, Quiet, Snapshot, Source};
 use timetable_core::protocol::BarLine;
+use timetable_core::quiet;
 use timetable_core::text::{ago, countdown, ellipsize, escape, minutes};
 
 /// The agenda is stale after this many missed refreshes (and at least 15
@@ -65,6 +67,7 @@ pub fn status(s: &Snapshot, cfg: &Config, now: i64) -> agenda::Status {
         now,
         s.focus.as_ref(),
         &s.joined,
+        s.quiet,
         s.has_calendar(),
         s.source != Source::None,
         cfg,
@@ -112,6 +115,15 @@ pub fn line(s: &Snapshot, cfg: &Config, now: i64) -> BarLine {
                 countdown(s.focus.map(|f| f.end - now).unwrap_or_default())
             ),
         ),
+        (State::Quiet, Some(e)) => {
+            let label = if e.title.trim().is_empty() {
+                "Away"
+            } else {
+                e.title.trim()
+            };
+            with_icon(&b.icon_quiet, &escape(&ellipsize(label, b.max_chars)))
+        }
+        (State::Quiet, None) => with_icon(&b.icon_quiet, "Quiet"),
         (State::Free, _) if b.free_until => match st.free_until {
             Some(t) => format!("free until {}", hhmm(t, zone)),
             None => String::new(),
@@ -135,6 +147,9 @@ pub fn line(s: &Snapshot, cfg: &Config, now: i64) -> BarLine {
         format!("{segment}{}{clock}", escape(&b.separator))
     };
     let mut class = vec![st.state.as_str().to_string()];
+    if st.state == State::Quiet && st.event.is_some() {
+        class.push("away".into());
+    }
     if st.state == State::Now {
         class.push("pulse".into());
     }
@@ -223,6 +238,27 @@ pub fn tooltip(s: &Snapshot, cfg: &Config, now: i64) -> String {
             countdown(f.end - now)
         ));
     }
+    match agenda::quiet_now(&s.events, now, s.quiet) {
+        Some(QuietReason::Away(e)) => {
+            out.push(format!("Away: {} (reminders paused)", e.title_or_default()))
+        }
+        Some(QuietReason::Manual { until: Some(t) }) => out.push(format!(
+            "Quiet {} (reminders paused)",
+            quiet::format_until(t, now, zone)
+        )),
+        Some(QuietReason::Manual { until: None }) => out.push("Quiet (reminders paused)".into()),
+        None => {
+            if let Quiet::Override { until } = s.quiet.active(now) {
+                if let Some(e) = agenda::active_away(&s.events, now) {
+                    out.push(format!(
+                        "Away overridden ({}) {}",
+                        e.title_or_default(),
+                        quiet::format_until(until, now, zone)
+                    ));
+                }
+            }
+        }
+    }
     out.push(String::new());
     out.push(zones_line(cfg, now));
     out.push(freshness(s, cfg, now));
@@ -266,6 +302,7 @@ mod tests {
         c.bar.icon_in = String::new();
         c.bar.icon_focus = String::new();
         c.bar.icon_own = String::new();
+        c.bar.icon_quiet = String::new();
         c
     }
 
@@ -407,5 +444,34 @@ mod tests {
         assert!(t.starts_with("Tue Nov 10 · 2 left today\n  13:00    Standup & sync · Google Meet\n  14:00    Sprint review"));
         assert!(t.contains("Chicago 12:53 CST · EET 20:53 · GMT 18:53"));
         assert!(t.ends_with("refreshed 5 min ago"));
+    }
+
+    #[test]
+    fn quiet_and_away_lines() {
+        let c = cfg();
+        let mut s = snap();
+        s.quiet = Quiet::On {
+            until: Some(at("18:00")),
+        };
+        let l = fresh(&s, &c, at("13:01"));
+        assert_eq!(l.text, "Quiet  Tue Nov 10  13:01");
+        assert_eq!(l.class, vec!["quiet"]);
+        assert!(l.tooltip.contains("Quiet until 18:00 (reminders paused)"));
+
+        let mut s = snap();
+        s.events.push(Event {
+            uid: "pto".into(),
+            title: "Nate PTO".into(),
+            start: at("00:00"),
+            end: at("00:00") + 86400,
+            all_day: true,
+            own: true,
+            away: true,
+            ..Default::default()
+        });
+        let l = fresh(&s, &c, at("13:01"));
+        assert_eq!(l.text, "Nate PTO  Tue Nov 10  13:01");
+        assert_eq!(l.class, vec!["quiet", "away"]);
+        assert!(l.tooltip.contains("Away: Nate PTO (reminders paused)"));
     }
 }

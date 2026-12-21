@@ -23,10 +23,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use timetable_core::config::Config;
 use timetable_core::fetch::{self, Location};
-use timetable_core::model::{Event, Focus, Snapshot, Source};
-use timetable_core::protocol::{Event as BoardEvent, FocusAction, Reply, Request, SubKind};
+use timetable_core::model::{Event, Focus, Quiet, Snapshot, Source};
+use timetable_core::protocol::{
+    Event as BoardEvent, FocusAction, QuietAction, Reply, Request, SubKind,
+};
 use timetable_core::transport::{Listener, Stream};
-use timetable_core::{agenda, expand, ical, now, now_secs, paths};
+use timetable_core::{agenda, expand, ical, now, now_secs, paths, quiet as quiet_time};
 
 /// How often the config file is checked for changes.
 const CONFIG_EVERY: Duration = Duration::from_secs(2);
@@ -52,6 +54,8 @@ struct State {
     /// The address `url_command` printed, kept until it stops working.
     location: Option<Location>,
     focus: Option<Focus>,
+    /// Manual quiet state or away override.
+    quiet: Quiet,
     /// Reminders already sent: `uid@start#minutes`.
     reminded: HashSet<String>,
     /// Events Join opened (`uid@start`), sorted. Memory only.
@@ -184,6 +188,7 @@ fn save_cache(fetched_at: f64, events: &[Event]) {
 /// A file to write. The writer thread takes them in order.
 enum Save {
     Focus(Option<Focus>),
+    Quiet(Quiet),
     Reminded(Vec<String>),
     /// Answers when everything before it is written.
     Flush(mpsc::Sender<()>),
@@ -193,6 +198,7 @@ fn writer(rx: mpsc::Receiver<Save>) {
     while let Ok(s) = rx.recv() {
         match s {
             Save::Focus(f) => save_focus(f.as_ref()),
+            Save::Quiet(q) => save_quiet(q),
             Save::Reminded(v) => {
                 let _ = paths::write_private(
                     &paths::reminded_file(),
@@ -221,6 +227,27 @@ fn save_focus(f: Option<&Focus>) {
         }
         None => {
             let _ = std::fs::remove_file(paths::focus_file());
+        }
+    }
+}
+
+fn load_quiet() -> Quiet {
+    std::fs::read_to_string(paths::quiet_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Quiet>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_quiet(q: Quiet) {
+    match q {
+        Quiet::Auto => {
+            let _ = std::fs::remove_file(paths::quiet_file());
+        }
+        other => {
+            let _ = paths::write_private(
+                &paths::quiet_file(),
+                serde_json::to_string(&other).unwrap_or_default().as_bytes(),
+            );
         }
     }
 }
@@ -262,6 +289,7 @@ fn snapshot(st: &State) -> Snapshot {
         error: st.error.clone(),
         cached: st.cached,
         focus: st.focus.filter(|f| f.running(n)),
+        quiet: st.quiet.active(n),
         joined: st.joined.clone(),
         config_error: st.cfg_error.clone(),
         warnings: st.warnings.clone(),
@@ -375,7 +403,7 @@ fn fetch_once(d: &Shared) {
             let n = now_secs();
             let (from, to) =
                 expand::window(n, zone, cfg.calendar.past_days, cfg.calendar.future_days);
-            let mut x = expand::expand(&feed, zone, from, to);
+            let mut x = expand::expand_with(&feed, zone, from, to, &cfg.calendar.away);
             agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
             let warnings = expand::warnings(&feed, &x);
             eprintln!(
@@ -414,7 +442,7 @@ fn fetch_once(d: &Shared) {
             st.backoff = 0;
             st.cached = false;
             if let Some(f) = st.focus {
-                let c = agenda::clamp_focus(f, &st.events, n, &st.cfg);
+                let c = agenda::clamp_focus(f, &st.events, n, st.quiet, &st.cfg);
                 if c != f {
                     st.focus = Some(c);
                     let _ = st.disk.send(Save::Focus(Some(c)));
@@ -486,21 +514,31 @@ fn fetcher(d: Shared) {
 fn housekeeping(d: &Shared, st: &mut State) {
     let n = now_secs();
     let zone = st.cfg.local_zone();
+    // Drop an expired manual mute or away override.
+    let q = st.quiet.active(n);
+    if q != st.quiet {
+        st.quiet = q;
+        let _ = st.disk.send(Save::Quiet(q));
+    }
     // A focus block that ended.
     if let Some(f) = st.focus.filter(|f| !f.running(n)) {
         st.focus = None;
         let _ = st.disk.send(Save::Focus(None));
         // Do not announce one that ended long ago (the machine slept).
         if n - f.end < 120 {
-            let next = agenda::upcoming(&st.events, n)
-                .filter(|e| e.start - n < 3600)
-                .map(|e| {
-                    format!(
-                        "{} at {}",
-                        e.title_or_default(),
-                        crate::bar::hhmm(e.start, zone)
-                    )
-                });
+            let next = if agenda::quiet_now(&st.events, n, st.quiet).is_none() {
+                agenda::upcoming(&st.events, n)
+                    .filter(|e| e.start - n < 3600)
+                    .map(|e| {
+                        format!(
+                            "{} at {}",
+                            e.title_or_default(),
+                            crate::bar::hhmm(e.start, zone)
+                        )
+                    })
+            } else {
+                None
+            };
             act_notify(
                 "Focus block over",
                 &match next {
@@ -519,6 +557,7 @@ fn housekeeping(d: &Shared, st: &mut State) {
         &st.cfg.reminders.minutes,
         &st.reminded,
         &st.joined,
+        st.quiet,
     );
     if !due.is_empty() {
         for (i, r) in due.iter().enumerate() {
@@ -763,8 +802,12 @@ fn do_join(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, Strin
         Some(k) => find_event(d, k).ok_or("that event is no longer in the agenda"),
         None => {
             let st = d.lock();
+            let n = now_secs();
+            if agenda::quiet_now(&st.events, n, st.quiet).is_some() {
+                return Err("calendar is quiet; run `timetable quiet off` to resume".into());
+            }
             let zone = st.cfg.local_zone();
-            let t = agenda::join_target(&st.events, now_secs(), &st.joined, &st.cfg, zone);
+            let t = agenda::join_target(&st.events, n, &st.joined, &st.cfg, zone);
             Ok(t?.clone())
         }
     };
@@ -862,7 +905,7 @@ fn focus(d: &Shared, action: FocusAction) -> Reply {
         FocusAction::Toggle => !running,
     };
     let reply = if start {
-        match agenda::focus_plan(&st.events, n, &st.cfg, zone) {
+        match agenda::focus_plan(&st.events, n, st.quiet, &st.cfg, zone) {
             Ok(p) => {
                 let f = Focus {
                     start: p.start,
@@ -901,6 +944,60 @@ fn focus(d: &Shared, action: FocusAction) -> Reply {
     reply
 }
 
+fn quiet(d: &Shared, action: QuietAction, until: Option<i64>) -> Reply {
+    let mut st = d.lock();
+    let n = now_secs();
+    let zone = st.cfg.local_zone();
+    st.quiet = st.quiet.active(n);
+    let enable = match action {
+        QuietAction::On => Some(true),
+        QuietAction::Off => Some(false),
+        QuietAction::Auto => None,
+        QuietAction::Toggle => Some(agenda::quiet_now(&st.events, n, st.quiet).is_none()),
+    };
+    let (next, message) = match enable {
+        Some(true) => {
+            if let Some(t) = until {
+                if t <= n {
+                    return Reply::err("quiet deadline must be in the future");
+                }
+            }
+            let msg = match until {
+                Some(t) => format!("Quiet {}", quiet_time::format_until(t, n, zone)),
+                None => "Quiet until turned off".into(),
+            };
+            (Quiet::On { until }, msg)
+        }
+        Some(false) => match agenda::active_away(&st.events, n) {
+            Some(e) => {
+                let until = e.end.min(quiet_time::next_midnight(n, zone)).max(n + 60);
+                let msg = format!(
+                    "Resumed {} (overriding {})",
+                    quiet_time::format_until(until, n, zone),
+                    e.title_or_default()
+                );
+                (Quiet::Override { until }, msg)
+            }
+            None => (Quiet::Auto, "Quiet off (auto)".into()),
+        },
+        None => match agenda::active_away(&st.events, n) {
+            Some(e) => (
+                Quiet::Auto,
+                format!("Quiet set to auto (away: {})", e.title_or_default()),
+            ),
+            None => (Quiet::Auto, "Quiet set to auto".into()),
+        },
+    };
+    st.quiet = next;
+    let _ = st.disk.send(Save::Quiet(next));
+    refresh(&mut st);
+    d.tick.notify_all();
+    Reply {
+        message: Some(message),
+        ..Reply::ok()
+    }
+}
+
 /// The longest span one `range` request may ask for.
 const RANGE_MAX: i64 = 100 * 86400;
 
@@ -928,7 +1025,7 @@ fn range(d: &Shared, from: i64, to: i64) -> Reply {
     };
     let events = match feed {
         Some(feed) => {
-            let mut x = expand::expand(&feed, cfg.local_zone(), from, to);
+            let mut x = expand::expand_with(&feed, cfg.local_zone(), from, to, &cfg.calendar.away);
             agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
             x.events
         }
@@ -1064,6 +1161,7 @@ fn handle(d: Shared, stream: Stream) {
                 Reply::ok()
             }
             Request::Focus { action } => focus(&d, action),
+            Request::Quiet { action, until } => quiet(&d, action, until),
             Request::Quit => {
                 quit(&d, &mut writer);
                 return;
@@ -1118,6 +1216,10 @@ pub fn run() -> Result<i32> {
     if focus.is_none() {
         save_focus(None);
     }
+    let quiet = load_quiet().active(n);
+    if quiet.is_auto() {
+        save_quiet(Quiet::Auto);
+    }
     let has_source = fetch::source(&cfg) != Source::None;
     let (disk, saves) = mpsc::channel();
     std::thread::spawn(move || writer(saves));
@@ -1131,6 +1233,7 @@ pub fn run() -> Result<i32> {
         cached: false,
         location: None,
         focus,
+        quiet,
         reminded: load_reminded(),
         joined: vec![],
         calendar: None,

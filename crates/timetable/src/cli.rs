@@ -4,10 +4,10 @@ use anyhow::{anyhow, Result};
 use std::io::Write;
 use std::time::{Duration, Instant};
 use timetable_core::config::Config;
-use timetable_core::model::{Snapshot, Source};
-use timetable_core::protocol::{FocusAction, OpenView, Reply, Request, SubKind};
+use timetable_core::model::{Quiet, Snapshot, Source};
+use timetable_core::protocol::{FocusAction, OpenView, QuietAction, Reply, Request, SubKind};
 use timetable_core::text::countdown;
-use timetable_core::{agenda, expand, fetch, links, now_secs, paths};
+use timetable_core::{agenda, expand, fetch, links, now_secs, paths, quiet};
 
 const HELP: &str = "\
 timetable: your calendar in the waybar clock
@@ -24,6 +24,8 @@ Usage:
   timetable calendar [--dry-run]    open today in Google Calendar
   timetable focus start|stop|toggle a focus block until just before the next event
   timetable focus status            the running block
+  timetable quiet [on|off|auto|toggle|status] [--for SPAN | --until WHEN]
+                                    silence reminders and bar alerts
   timetable agenda [--days N] [--json]
                                     today's events (and N-1 more days) as text
   timetable refresh                 read the calendar again now
@@ -150,6 +152,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             };
             command(Request::Focus { action })
         }
+        "quiet" => quiet_cmd(rest),
         "refresh" => {
             takes(&[], &[])?;
             refresh()
@@ -382,7 +385,7 @@ fn focus_status() -> Result<i32> {
             crate::bar::hhmm(f.end, zone),
             countdown(f.end - n)
         ),
-        None => match agenda::focus_plan(&s.events, n, &cfg, zone) {
+        None => match agenda::focus_plan(&s.events, n, s.quiet, &cfg, zone) {
             Ok(p) => println!(
                 "No focus block. Starting one now runs {} min, until {}{}.",
                 p.minutes(),
@@ -393,6 +396,99 @@ fn focus_status() -> Result<i32> {
             ),
             Err(e) => println!("No focus block ({e})."),
         },
+    }
+    Ok(0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QuietCmd {
+    Status,
+    Set {
+        action: QuietAction,
+        until: Option<i64>,
+    },
+}
+
+fn parse_quiet_args(rest: &[String], now: i64, zone: chrono_tz::Tz) -> Result<QuietCmd> {
+    let (action, flags) = match rest.first().map(String::as_str) {
+        None | Some("status") => (None, rest.get(1..).unwrap_or(&[])),
+        Some("on") => (Some(QuietAction::On), &rest[1..]),
+        Some("off") => (Some(QuietAction::Off), &rest[1..]),
+        Some("auto") => (Some(QuietAction::Auto), &rest[1..]),
+        Some("toggle") => (Some(QuietAction::Toggle), &rest[1..]),
+        Some(a) if a.starts_with('-') => (Some(QuietAction::On), rest),
+        Some(other) => {
+            return Err(anyhow!(
+                "unknown quiet command `{other}` (on, off, auto, toggle, status)"
+            ))
+        }
+    };
+    let a = Args::parse("quiet", flags, &[], &["--for", "--until"])?;
+    let for_v = a.value("--for");
+    let until_v = a.value("--until");
+    if for_v.is_some() && until_v.is_some() {
+        return Err(anyhow!("pass either --for or --until, not both"));
+    }
+    let Some(action) = action else {
+        if for_v.is_some() || until_v.is_some() {
+            return Err(anyhow!(
+                "`timetable quiet status` does not take --for or --until"
+            ));
+        }
+        return Ok(QuietCmd::Status);
+    };
+    if matches!(action, QuietAction::Off | QuietAction::Auto)
+        && (for_v.is_some() || until_v.is_some())
+    {
+        return Err(anyhow!("--for and --until only apply to `on` or `toggle`"));
+    }
+    let until = match (for_v, until_v) {
+        (Some(d), None) => Some(quiet::parse_for(d, now).map_err(|e| anyhow!(e))?),
+        (None, Some(u)) => Some(quiet::parse_until(u, now, zone).map_err(|e| anyhow!(e))?),
+        _ => None,
+    };
+    Ok(QuietCmd::Set { action, until })
+}
+
+fn quiet_cmd(rest: &[String]) -> Result<i32> {
+    let cfg = config();
+    let zone = cfg.local_zone();
+    match parse_quiet_args(rest, now_secs(), zone)? {
+        QuietCmd::Status => quiet_status(&cfg),
+        QuietCmd::Set { action, until } => command(Request::Quiet { action, until }),
+    }
+}
+
+fn quiet_status(cfg: &Config) -> Result<i32> {
+    let s = snapshot_with_data(Duration::from_secs(5))?;
+    let n = now_secs();
+    let zone = cfg.local_zone();
+    match agenda::quiet_now(&s.events, n, s.quiet) {
+        Some(agenda::QuietReason::Away(e)) => {
+            println!("Away: {} (reminders and bar paused).", e.title_or_default());
+        }
+        Some(agenda::QuietReason::Manual { until: Some(t) }) => {
+            println!(
+                "Quiet {} (reminders and bar paused).",
+                quiet::format_until(t, n, zone)
+            );
+        }
+        Some(agenda::QuietReason::Manual { until: None }) => {
+            println!("Quiet until turned off (reminders and bar paused).");
+        }
+        None => {
+            if let Quiet::Override { until } = s.quiet.active(n) {
+                if let Some(e) = agenda::active_away(&s.events, n) {
+                    println!(
+                        "Active: overriding {} {}.",
+                        e.title_or_default(),
+                        quiet::format_until(until, n, zone)
+                    );
+                    return Ok(0);
+                }
+            }
+            println!("Not quiet (auto).");
+        }
     }
     Ok(0)
 }
@@ -495,10 +591,11 @@ fn agenda_cmd(days: u32, json: bool) -> Result<i32> {
                 .as_deref()
                 .map(|k| format!("  [{}]", links::label(k)))
                 .unwrap_or_default();
-            let note = match (e.own && !e.all_day, e.answer.label()) {
-                (true, _) => "  (own time)".to_string(),
-                (false, Some(a)) => format!("  ({a})"),
-                (false, None) => String::new(),
+            let note = match (e.away, e.own && !e.all_day, e.answer.label()) {
+                (true, _, _) => "  (away)".to_string(),
+                (false, true, _) => "  (own time)".to_string(),
+                (false, false, Some(a)) => format!("  ({a})"),
+                (false, false, None) => String::new(),
             };
             println!("{mark} {when}  {}{kind}{note}", e.title_or_default());
         }
@@ -534,6 +631,33 @@ fn status(json: bool) -> Result<i32> {
             "focus",
             crate::bar::hhmm(f.end, cfg.local_zone())
         );
+    }
+    match agenda::quiet_now(&s.events, n, s.quiet) {
+        Some(agenda::QuietReason::Away(e)) => {
+            println!("{:<10}away ({})", "quiet", e.title_or_default());
+        }
+        Some(agenda::QuietReason::Manual { until: Some(t) }) => {
+            println!(
+                "{:<10}{}",
+                "quiet",
+                quiet::format_until(t, n, cfg.local_zone())
+            );
+        }
+        Some(agenda::QuietReason::Manual { until: None }) => {
+            println!("{:<10}until turned off", "quiet");
+        }
+        None => {
+            if let Quiet::Override { until } = s.quiet.active(n) {
+                if let Some(e) = agenda::active_away(&s.events, n) {
+                    println!(
+                        "{:<10}overriding {} {}",
+                        "quiet",
+                        e.title_or_default(),
+                        quiet::format_until(until, n, cfg.local_zone())
+                    );
+                }
+            }
+        }
     }
     for w in &s.warnings {
         println!("{:<10}{w}", "warning");
@@ -875,11 +999,59 @@ mod tests {
 
     #[test]
     fn help_never_runs_the_command() {
-        for cmd in ["join", "calendar", "daemon", "bar", "restart", "refresh"] {
+        for cmd in [
+            "join", "calendar", "daemon", "bar", "restart", "refresh", "quiet",
+        ] {
             assert_eq!(run(&args(&[cmd, "--help"])).unwrap(), 0);
             assert_eq!(run(&args(&[cmd, "-h"])).unwrap(), 0);
             assert!(run(&args(&[cmd, "--nonsense"])).is_err());
         }
+    }
+
+    #[test]
+    fn quiet_arg_parsing() {
+        let z = chrono_tz::America::Chicago;
+        let now = timetable_core::expand::local_instant(
+            chrono::NaiveDateTime::parse_from_str("2026-12-21 10:00", "%Y-%m-%d %H:%M").unwrap(),
+            z,
+        );
+        assert_eq!(parse_quiet_args(&[], now, z).unwrap(), QuietCmd::Status);
+        assert_eq!(
+            parse_quiet_args(&args(&["status"]), now, z).unwrap(),
+            QuietCmd::Status
+        );
+        assert_eq!(
+            parse_quiet_args(&args(&["off"]), now, z).unwrap(),
+            QuietCmd::Set {
+                action: QuietAction::Off,
+                until: None
+            }
+        );
+        assert_eq!(
+            parse_quiet_args(&args(&["auto"]), now, z).unwrap(),
+            QuietCmd::Set {
+                action: QuietAction::Auto,
+                until: None
+            }
+        );
+        assert_eq!(
+            parse_quiet_args(&args(&["--for", "2h"]), now, z).unwrap(),
+            QuietCmd::Set {
+                action: QuietAction::On,
+                until: Some(now + 7200)
+            }
+        );
+        assert_eq!(
+            parse_quiet_args(&args(&["on", "--until", "2027-01-04"]), now, z).unwrap(),
+            QuietCmd::Set {
+                action: QuietAction::On,
+                until: Some(quiet::parse_until("2027-01-04", now, z).unwrap())
+            }
+        );
+        assert!(parse_quiet_args(&args(&["--for", "2h", "--until", "tomorrow"]), now, z).is_err());
+        assert!(parse_quiet_args(&args(&["off", "--for", "2h"]), now, z).is_err());
+        assert!(parse_quiet_args(&args(&["status", "--for", "2h"]), now, z).is_err());
+        assert!(parse_quiet_args(&args(&["bogus"]), now, z).is_err());
     }
 
     #[test]
