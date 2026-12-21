@@ -23,8 +23,10 @@ the spec.
 - **Not a calendar client.** No editing, no accepting invites, no OAuth.
   The month view shows the calendar's shape; changes happen in Google
   Calendar, which any event opens.
-- **No do not disturb of its own.** Reminders are ordinary notifications;
-  swaync decides whether they show.
+- **Calendar-level quiet only.** Reminders remain ordinary notifications
+  and swaync/Telegraph still decides global do not disturb, while Timetable
+  itself supports `calendar.away` and timed `timetable quiet` so work
+  calendars can stay silent without muting unrelated desktop alerts.
 - **One calendar.** One feed (or file) per daemon.
 
 ## Architecture
@@ -56,6 +58,7 @@ flowchart LR
 | User stylesheet | `~/.config/timetable/style.css` | `TIMETABLE_CONFIG_DIR` |
 | Every drawer's stylesheet | `~/.config/bar-anchor/style.css` | `XDG_CONFIG_HOME` |
 | Running focus block | `$XDG_STATE_HOME/timetable/focus.json` | `TIMETABLE_STATE_DIR` |
+| Quiet state / away override | `$XDG_STATE_HOME/timetable/quiet.json` | `TIMETABLE_STATE_DIR` |
 | Reminders sent | `$XDG_STATE_HOME/timetable/reminded.json` | `TIMETABLE_STATE_DIR` |
 | Drawer's day view | `$XDG_STATE_HOME/timetable/view` (`strip` or `timeline`) | `TIMETABLE_STATE_DIR` |
 | Logs | `$XDG_STATE_HOME/timetable/daemon.log`, `board.log` | `TIMETABLE_STATE_DIR` |
@@ -183,6 +186,12 @@ back to `calendar.future_days` ahead, local midnights):
   instance without a guest list keeps the series'), no organizer besides
   the owner (feeds that hide guests still name one), no meeting link and no
   invitation left unaccepted. The daemon adds titles containing a `calendar.own_time` entry (any case).
+- **Away:** events you own (no external organizer, inheriting the series'
+  organizer on moved instances) whose title contains a `calendar.away`
+  entry (any case). Away events also count as own time. While an away
+  event runs (and is not overridden), Timetable is quiet: no reminders
+  fire, the bar stays calm as `quiet` (with class `away`), Join without a
+  key refuses to open a meeting, and focus blocks ignore meetings.
 
 Own time is yours, not a meeting: it is never next, never `soon`, `now`
 or `in`, gets no reminders and counts as free for gaps, "free until" and
@@ -245,6 +254,7 @@ event that is not your own time:
 |---|---|---|
 | `now` | A timed event started less than `bar.now_minutes` (5) ago, over already or not (some have no length) | `icon_now Standup · Join` (`· now` without a link) |
 | `focus` | A focus block is running | `icon_focus Focus 23:14` |
+| `quiet` | Manual quiet is active, or a `calendar.away` event runs (unless overridden) | `icon_quiet Nate PTO` (with class `away`) or `icon_quiet Quiet` |
 | `offline` | A calendar is set but has never been read | the clock with a dim `icon_offline` |
 | `soon` | The next timed event starts within `bar.soon_minutes` (10) | `icon_event Standup in 7m` |
 | `in` | A timed event is running | `icon_in Standup · 9m left` |
@@ -262,7 +272,8 @@ down calmly as `next`, and from its start it is `in`. The daemon keeps the
 joined keys (`uid@start`) in memory, pruned a day after the start, so a
 restart forgets them.
 
-The class is a list: the state, `pulse` with `now`, `config-error` when
+The class is a list: the state, `away` with an automatic `quiet` state,
+`pulse` with `now`, `config-error` when
 the config file cannot be read (the tooltip says why), and `stale` when the
 agenda is older than three refresh intervals (at least 15 minutes), which
 also puts the dim `icon_offline` before the clock. `alt` is the state. The
@@ -320,6 +331,32 @@ The daemon closes the drawer as Join does and runs
 `sh -c '<join.opener> "$1"' timetable <page>`: the profile meetings open
 in is the one signed in to the calendar. `--dry-run` only says what it
 would open.
+
+## Quiet and away
+
+`calendar.away` lists title substrings (`["PTO", "OOO", "Vacation"]`,
+any case) matched against events you own (no external organizer). While
+one runs, or while manual quiet is on, Timetable skips reminders,
+ignores meetings in focus planning and clamping, refuses bare `join`
+requests (explicit event keys still work), and shows `quiet` in the bar
+(with class `away` and the event title when automatic). A running focus
+block still shows its countdown over `quiet`.
+
+`timetable quiet [on|off|auto|toggle|status] [--for SPAN | --until WHEN]`
+sets manual quiet or overrides an active away event. State persists in
+`quiet.json` as `{"mode":"on","until":...}` or
+`{"mode":"override","until":...}`; `auto` removes the file. Turning
+quiet off while an away event runs stores an override until that event
+ends or local midnight, whichever comes first. Expired deadlines revert
+to `auto`.
+
+In the drawer, the header **Quiet** button (and `q`) toggles an inline
+picker (**2 hours**, **Rest of today**, **Until Mon ...**, **Until turned
+off**, and **Resume** when quiet). A banner under the header explains
+the active quiet or override state with a one-click **Resume today**,
+**Resume**, or **Back to away** button. Today's silenced meetings are
+dimmed in the strip, timeline, and rows, and stay clickable to open in
+Google Calendar.
 
 ## Focus blocks
 
@@ -546,6 +583,7 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 {"cmd":"open","key":"<uid>@1794411000","dry_run":false}
 {"cmd":"refresh"}
 {"cmd":"focus","action":"start"}
+{"cmd":"quiet","action":"on","until":1799647200}
 {"cmd":"range","from":1796018400,"to":1799647200}
 {"cmd":"quit"}
 ```
@@ -583,11 +621,12 @@ the show until it subscribes. One that cannot start, or stops within 300 ms
 
 The snapshot (`timetable status --json`) is `version`, `now`, `source`
 (`none`, `url_command`, `url`, `file`), `events` (each `uid`, `title`,
-`start`, `end`, `all_day`, `location`, `link`, `kind`, `own`, `answer`
+`start`, `end`, `all_day`, `location`, `link`, `kind`, `own`, `away`, `answer`
 (`maybe` or `unanswered`), `recur` (an occurrence's original start) and
 `recur_day` (that start was a date);
-the last four left out when not set), `fetched_at`,
-`attempted_at`, `error`, `cached`, `focus`, `joined` (the keys of events
+the last five left out when not set), `fetched_at`,
+`attempted_at`, `error`, `cached`, `focus`, `quiet` (left out when
+`auto`), `joined` (the keys of events
 Join opened, left out when empty), `config_error`, `warnings` (left out
 when empty), `google`, `fetching_since` (while a read is under way) and
 `ticked_at` (the ticker's last wake). `doctor` reads the last two to tell a
@@ -607,6 +646,7 @@ Unix seconds. It never contains the address.
 | `calendar.past_days` | `1` | Days back in the agenda |
 | `calendar.future_days` | `14` | Days ahead in the agenda |
 | `calendar.own_time` | `[]` | Titles that are your own time even with guests (`["Lunch"]`), any case, anywhere in the title |
+| `calendar.away` | `[]` | Titles of events you own that quiet Timetable while running (`["PTO", "OOO", "Vacation"]`), any case, anywhere in the title |
 | `calendar.week_start` | `"sunday"` | The month's first column: `sunday` or `monday` |
 | `clock.format` | `"%a %b %-d  %H:%M"` | The bar clock, chrono strftime |
 | `clock.zone` | `""` | Your IANA zone; empty reads `TZ`, then `/etc/localtime` |
@@ -623,6 +663,7 @@ Unix seconds. It never contains the address.
 | `bar.icon_in` | `"\U000F0849"` | Before `in` text |
 | `bar.icon_focus` | `"\U000F051B"` | Before the focus countdown |
 | `bar.icon_own` | `"\U000F032A"` | Before `own` text |
+| `bar.icon_quiet` | `"\U000F009B"` | Before `quiet` and away text |
 | `bar.icon_offline` | `"\U000F0164"` | Dim, before the clock when offline or stale |
 | `bar.namespace` | `"waybar"` | The bar's layer-shell namespace |
 | `join.workspace` | `"2"` | Workspace to switch to; empty stays put |
@@ -669,6 +710,7 @@ whether `timetable-board` starts and is the same version.
 | <kbd>c</kbd> | Copy its link |
 | <kbd>e</kbd> | Open its event in Google Calendar (so does a click on any event) |
 | <kbd>f</kbd> | Start or stop a focus block |
+| <kbd>q</kbd> | Open or close the quiet preset picker |
 | <kbd>r</kbd> | Read the calendar now |
 | <kbd>v</kbd> | Switch the day between the strip and the timeline |
 | <kbd>m</kbd> | Switch between the day and the month |

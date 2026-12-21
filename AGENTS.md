@@ -83,8 +83,10 @@ Keep the runtime directory's path short: a socket path has about 100 bytes.
 - No one-second polling. The ticker wakes at the next minute, and every
   second only while a focus block runs.
 - All-day events are never "next" and never get reminders.
-- Do not add do not disturb logic: reminders are ordinary notifications and
-  swaync silences them.
+- Do not add global do not disturb logic: reminders are ordinary
+  notifications and swaync/Telegraph silences them. Calendar-level quiet
+  (`calendar.away` and `timetable quiet`) is separate and only silences
+  Timetable itself.
 
 ## When behavior changes
 
