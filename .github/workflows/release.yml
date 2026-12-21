@@ -18,7 +18,7 @@ jobs:
 
   release:
     needs: checks
-    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.1
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.3
     # Only its publishing job writes.
     permissions:
       contents: write
