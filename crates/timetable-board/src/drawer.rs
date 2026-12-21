@@ -21,13 +21,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
-use timetable_core::agenda::{self, Span, State};
+use timetable_core::agenda::{self, QuietReason, Span, State};
 use timetable_core::config::Config;
 use timetable_core::expand::{self, local_date, midnight};
 use timetable_core::links;
-use timetable_core::model::{Answer, Event, Focus, Snapshot, Source};
+use timetable_core::model::{Answer, Event, Focus, Quiet, Snapshot, Source};
 use timetable_core::paths;
-use timetable_core::protocol::{Event as BoardEvent, FocusAction, OpenView, Request};
+use timetable_core::protocol::{Event as BoardEvent, FocusAction, OpenView, QuietAction, Request};
+use timetable_core::quiet;
 use timetable_core::text::{ago, countdown, minutes};
 use timetable_core::view::{self, Loaded, RangeCache};
 
@@ -114,6 +115,8 @@ struct Day<'a> {
     gaps: Vec<(i64, i64)>,
     next: Option<String>,
     focus: Option<Focus>,
+    /// Today is quiet (manual mute or active away event): meetings dim.
+    quiet: bool,
     /// Events open in Google Calendar, through this.
     open: Option<&'a async_channel::Sender<Msg>>,
 }
@@ -132,7 +135,12 @@ impl Day<'_> {
     fn event(&self, e: &Event, text: &str) -> gtk::Label {
         let l = label(text, &["ev"]);
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        if e.running(self.now) {
+        if self.quiet && e.meeting() {
+            l.add_css_class("silenced");
+            if e.end <= self.now {
+                l.add_css_class("past");
+            }
+        } else if e.running(self.now) {
             l.add_css_class("current");
         } else if e.end <= self.now {
             l.add_css_class("past");
@@ -147,10 +155,12 @@ impl Day<'_> {
             Answer::Maybe => l.add_css_class("maybe"),
             Answer::Unanswered => l.add_css_class("unanswered"),
         }
-        let note = match (e.own, e.answer.label()) {
-            (true, _) => " (own time)".to_string(),
-            (false, Some(a)) => format!(" ({a})"),
-            (false, None) => String::new(),
+        let note = match (e.away, e.own, self.quiet && e.meeting(), e.answer.label()) {
+            (true, _, _, _) => " (away)".to_string(),
+            (false, true, _, _) => " (own time)".to_string(),
+            (false, false, true, _) => " (quiet)".to_string(),
+            (false, false, false, Some(a)) => format!(" ({a})"),
+            (false, false, false, None) => String::new(),
         };
         let tip = format!(
             "{} to {}  {}{note}",
@@ -275,7 +285,7 @@ fn status(state: State) -> Status {
         State::Next | State::In => Status::Frost,
         State::Soon => Status::Caution,
         State::Now => Status::Stop,
-        State::Offline => Status::Idle,
+        State::Quiet | State::Offline => Status::Idle,
     }
 }
 
@@ -367,6 +377,18 @@ pub struct Drawer {
     connected: Cell<bool>,
 
     header: Header,
+    quiet_btn: gtk::Button,
+    quiet_picker: gtk::Box,
+    quiet_2h_btn: gtk::Button,
+    quiet_today_btn: gtk::Button,
+    quiet_mon_btn: gtk::Button,
+    quiet_indef_btn: gtk::Button,
+    quiet_resume_btn: gtk::Button,
+    picker_open: Cell<bool>,
+    quiet_banner: gtk::Box,
+    quiet_banner_text: gtk::Label,
+    quiet_banner_btn: gtk::Button,
+    quiet_banner_action: Cell<QuietAction>,
     allday: gtk::Label,
     /// What went wrong: just now, with the daemon, the config or the
     /// calendar.
@@ -453,9 +475,54 @@ impl Drawer {
         header
             .root
             .insert_child_after(tabs.widget(), header.brand.parent().as_ref());
+        let quiet_btn = button("Quiet", "Pause reminders and bar alerts (q)");
+        let qbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        qbox.add_css_class("actions");
+        qbox.add_css_class("view");
+        qbox.set_valign(gtk::Align::Center);
+        qbox.append(&quiet_btn);
+        header.root.insert_child_after(&qbox, Some(tabs.widget()));
 
         let allday = wrapped("", &["allday"], Some(2));
         allday.set_visible(false);
+
+        let quiet_banner_text = label("", &["banner-text"]);
+        quiet_banner_text.set_hexpand(true);
+        quiet_banner_text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let quiet_banner_btn = button("Resume", "Resume reminders and bar alerts");
+        let qb_actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        qb_actions.add_css_class("actions");
+        qb_actions.add_css_class("view");
+        qb_actions.append(&quiet_banner_btn);
+        let quiet_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        quiet_banner.add_css_class("quiet-banner");
+        quiet_banner.append(&quiet_banner_text);
+        quiet_banner.append(&qb_actions);
+        quiet_banner.set_visible(false);
+
+        let quiet_2h_btn = button("2 hours", "Quiet for 2 hours");
+        let quiet_today_btn = button("Rest of today", "Quiet until midnight");
+        let quiet_mon_btn = button("Until Monday", "Quiet until next Monday at midnight");
+        let quiet_indef_btn = button("Until turned off", "Stay quiet until you resume");
+        let quiet_resume_btn = button("Resume", "Resume reminders and bar alerts");
+        let qp_btns = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        qp_btns.add_css_class("actions");
+        qp_btns.add_css_class("view");
+        for b in [
+            &quiet_2h_btn,
+            &quiet_today_btn,
+            &quiet_mon_btn,
+            &quiet_indef_btn,
+            &quiet_resume_btn,
+        ] {
+            qp_btns.append(b);
+        }
+        let quiet_picker = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        quiet_picker.add_css_class("quiet-picker");
+        quiet_picker.append(&label("QUIET FOR", &["t-label"]));
+        quiet_picker.append(&qp_btns);
+        quiet_picker.set_visible(false);
+
         let notice = Notice::new();
 
         // ---- zones
@@ -638,6 +705,8 @@ impl Drawer {
         panel.add_css_class("panel");
         panel.append(&header.root);
         panel.append(&allday);
+        panel.append(&quiet_banner);
+        panel.append(&quiet_picker);
         panel.append(notice.widget());
         // Everything between the header and the footer scrolls when the
         // monitor (or `drawer.max_height`) has no room for it.
@@ -681,6 +750,18 @@ impl Drawer {
             cfg: RefCell::new(cfg),
             connected: Cell::new(false),
             header,
+            quiet_btn,
+            quiet_picker,
+            quiet_2h_btn,
+            quiet_today_btn,
+            quiet_mon_btn,
+            quiet_indef_btn,
+            quiet_resume_btn,
+            picker_open: Cell::new(false),
+            quiet_banner,
+            quiet_banner_text,
+            quiet_banner_btn,
+            quiet_banner_action: Cell::new(QuietAction::Off),
             allday,
             notice,
             zones,
@@ -961,6 +1042,8 @@ impl Drawer {
         self.shell.on_close(move |_| {
             if let Some(d) = w.upgrade() {
                 d.offset.set(0);
+                d.picker_open.set(false);
+                d.quiet_picker.set_visible(false);
                 d.scroll.vadjustment().set_value(0.0);
                 d.clear_sigs();
             }
@@ -1017,6 +1100,53 @@ impl Drawer {
             });
         }
         bind(&self.focus_btn, Box::new(|d| d.toggle_focus()));
+        bind(&self.quiet_btn, Box::new(|d| d.toggle_quiet_picker()));
+        bind(
+            &self.quiet_2h_btn,
+            Box::new(|d| d.set_quiet_until(Some(timetable_core::now_secs() + 2 * 3600))),
+        );
+        bind(
+            &self.quiet_today_btn,
+            Box::new(|d| {
+                let z = d.cfg.borrow().local_zone();
+                d.set_quiet_until(Some(quiet::next_midnight(timetable_core::now_secs(), z)));
+            }),
+        );
+        bind(
+            &self.quiet_mon_btn,
+            Box::new(|d| {
+                let z = d.cfg.borrow().local_zone();
+                let today = local_date(timetable_core::now_secs(), z);
+                d.set_quiet_until(Some(midnight(quiet::next_monday(today), z)));
+            }),
+        );
+        bind(&self.quiet_indef_btn, Box::new(|d| d.set_quiet_until(None)));
+        bind(
+            &self.quiet_resume_btn,
+            Box::new(|d| {
+                d.picker_open.set(false);
+                d.quiet_picker.set_visible(false);
+                send(
+                    &d.tx,
+                    Request::Quiet {
+                        action: QuietAction::Off,
+                        until: None,
+                    },
+                );
+            }),
+        );
+        bind(
+            &self.quiet_banner_btn,
+            Box::new(|d| {
+                send(
+                    &d.tx,
+                    Request::Quiet {
+                        action: d.quiet_banner_action.get(),
+                        until: None,
+                    },
+                );
+            }),
+        );
         {
             // The drawers' keyboard: taken before any focused button (Enter
             // and Space belong to the month), chords left to GTK, a held
@@ -1042,6 +1172,27 @@ impl Drawer {
             &self.tx,
             Request::Focus {
                 action: FocusAction::Toggle,
+            },
+        );
+    }
+
+    fn toggle_quiet_picker(&self) {
+        let next = !self.picker_open.get();
+        self.picker_open.set(next);
+        self.quiet_picker.set_visible(next);
+        if self.shell.is_open() {
+            self.render();
+        }
+    }
+
+    fn set_quiet_until(&self, until: Option<i64>) {
+        self.picker_open.set(false);
+        self.quiet_picker.set_visible(false);
+        send(
+            &self.tx,
+            Request::Quiet {
+                action: QuietAction::On,
+                until,
             },
         );
     }
@@ -1160,6 +1311,7 @@ impl Drawer {
             gdk::Key::c => self.copy(),
             gdk::Key::e => self.edit(),
             gdk::Key::f => self.toggle_focus(),
+            gdk::Key::q => self.toggle_quiet_picker(),
             gdk::Key::r => send(&self.tx, Request::Refresh),
             gdk::Key::v => self.toggle_view(),
             gdk::Key::Left => self.step_day(-1),
@@ -1287,6 +1439,7 @@ impl Drawer {
             now,
             s.focus.as_ref(),
             &s.joined,
+            s.quiet,
             s.has_calendar(),
             s.source != Source::None,
             &cfg,
@@ -1318,6 +1471,7 @@ impl Drawer {
                     ("j", "join"),
                     ("e", "edit"),
                     ("f", "focus"),
+                    ("q", "quiet"),
                     ("v", "view"),
                     ("m", "month"),
                     ("\u{2190} \u{2192}", "days"),
@@ -1357,16 +1511,21 @@ impl Drawer {
                 .map(|e| minutes(agenda::minutes_until(e.start, now)))
                 .unwrap_or_default()
         };
-        let chip = match st.state {
-            State::Free => "free".to_string(),
-            State::Next | State::Soon => format!("next {}", until(&st.event)),
-            State::Now => "starting".into(),
-            State::In => "in a meeting".into(),
-            State::Own => "own time".into(),
-            State::Focus => "focus".into(),
-            State::Offline => "offline".into(),
+        let qnow = agenda::quiet_now(&s.events, now, s.quiet);
+        let (tone, chip) = match st.state {
+            State::Free => (status(st.state), "free".to_string()),
+            State::Next | State::Soon => (status(st.state), format!("next {}", until(&st.event))),
+            State::Now => (status(st.state), "starting".into()),
+            State::In => (status(st.state), "in a meeting".into()),
+            State::Own => (status(st.state), "own time".into()),
+            State::Focus => (status(st.state), "focus".into()),
+            State::Quiet => match &qnow {
+                Some(QuietReason::Away(_)) => (Status::Violet, "away".into()),
+                _ => (Status::Idle, "quiet".into()),
+            },
+            State::Offline => (status(st.state), "offline".into()),
         };
-        self.header.set_tone(status(st.state), &chip);
+        self.header.set_tone(tone, &chip);
         // Own time is go, softer.
         for w in [&self.header.lamp, &self.header.chip] {
             if st.state == State::Own {
@@ -1375,10 +1534,83 @@ impl Drawer {
                 w.remove_css_class("own");
             }
         }
+        self.quiet_btn.remove_css_class("away-on");
+        self.quiet_btn.remove_css_class("quiet-on");
+        match &qnow {
+            Some(QuietReason::Away(_)) => self.quiet_btn.add_css_class("away-on"),
+            Some(QuietReason::Manual { .. }) => self.quiet_btn.add_css_class("quiet-on"),
+            None => {}
+        }
+        let next_mon = quiet::next_monday(local_date(now, zone));
+        self.quiet_mon_btn
+            .set_label(&next_mon.format("Until %a %b %-d").to_string());
+        self.quiet_resume_btn.set_visible(qnow.is_some());
+        self.quiet_picker.set_visible(self.picker_open.get());
+        self.render_quiet_banner(s, qnow.as_ref(), zone, now);
         if self.mode.get() == OpenView::Month {
             self.render_all_day(&today, None);
         }
         self.render_notice(Some(s));
+    }
+
+    fn render_quiet_banner(&self, s: &Snapshot, qnow: Option<&QuietReason>, zone: Tz, now: i64) {
+        self.quiet_banner.remove_css_class("away");
+        self.quiet_banner.remove_css_class("manual");
+        match qnow {
+            Some(QuietReason::Away(e)) => {
+                self.quiet_banner.add_css_class("away");
+                let text = if e.all_day {
+                    format!(
+                        "All day: {} \u{b7} reminders and bar paused",
+                        e.title_or_default()
+                    )
+                } else {
+                    format!(
+                        "Away: {} \u{b7} reminders and bar paused",
+                        e.title_or_default()
+                    )
+                };
+                self.quiet_banner_text.set_label(&text);
+                self.quiet_banner_btn.set_label("Resume today");
+                self.quiet_banner_btn
+                    .set_tooltip_text(Some("Resume reminders and bar alerts for today"));
+                self.quiet_banner_action.set(QuietAction::Off);
+                self.quiet_banner.set_visible(true);
+            }
+            Some(QuietReason::Manual { until }) => {
+                self.quiet_banner.add_css_class("manual");
+                let when = until
+                    .map(|t| quiet::format_until(t, now, zone))
+                    .unwrap_or_else(|| "until turned off".into());
+                self.quiet_banner_text.set_label(&format!(
+                    "Calendar quiet {when} \u{b7} reminders and bar paused"
+                ));
+                self.quiet_banner_btn.set_label("Resume");
+                self.quiet_banner_btn
+                    .set_tooltip_text(Some("Turn manual quiet off"));
+                self.quiet_banner_action.set(QuietAction::Off);
+                self.quiet_banner.set_visible(true);
+            }
+            None => {
+                if let Quiet::Override { until } = s.quiet.active(now) {
+                    if let Some(e) = agenda::active_away(&s.events, now) {
+                        self.quiet_banner.add_css_class("manual");
+                        self.quiet_banner_text.set_label(&format!(
+                            "Away overridden ({}) \u{b7} active {}",
+                            e.title_or_default(),
+                            quiet::format_until(until, now, zone)
+                        ));
+                        self.quiet_banner_btn.set_label("Back to away");
+                        self.quiet_banner_btn
+                            .set_tooltip_text(Some("Return to automatic away mode"));
+                        self.quiet_banner_action.set(QuietAction::Auto);
+                        self.quiet_banner.set_visible(true);
+                        return;
+                    }
+                }
+                self.quiet_banner.set_visible(false);
+            }
+        }
     }
 
     /// The all-day events of the day on show: today's in the month view.
@@ -1500,9 +1732,48 @@ impl Drawer {
             State::Now | State::In | State::Own => ("NOW", st.event.clone()),
             _ => ("NEXT", upcoming.clone()),
         };
-        for c in ["caution", "stop", "own"] {
+        for c in ["caution", "stop", "own", "quiet", "violet"] {
             card.remove_css_class(c);
             self.next_head.remove_css_class(c);
+        }
+        if let Some(reason) = agenda::quiet_now(&s.events, now, s.quiet) {
+            card.add_css_class("quiet");
+            match reason {
+                QuietReason::Away(_) => {
+                    self.next_head.add_css_class("violet");
+                    self.next_head.set_label("AWAY");
+                }
+                QuietReason::Manual { .. } => {
+                    self.next_head.set_label("QUIET");
+                }
+            }
+            self.next_kind.set_label("REMINDERS OFF");
+            let rem = agenda::remaining_today(&s.events, now, zone);
+            let skipped: Vec<&Event> = rem.into_iter().filter(|e| e.meeting()).collect();
+            self.next_title.remove_css_class("editable");
+            self.next_title.set_cursor_from_name(None);
+            self.next_title.set_label(&match skipped.len() {
+                0 => "Nothing else on the calendar".to_string(),
+                1 => "1 meeting skipped today".into(),
+                n => format!("{n} meetings skipped today"),
+            });
+            self.next_title.set_tooltip_text(None);
+            if let Some(first) = skipped.first() {
+                self.next_when.set_label(&format!(
+                    "Next skipped: {} {} to {}",
+                    first.title_or_default(),
+                    hhmm(first.start, zone),
+                    hhmm(first.end, zone)
+                ));
+                self.next_when.set_visible(true);
+            } else {
+                self.next_when.set_visible(false);
+            }
+            self.join_btn.set_visible(false);
+            self.copy_btn.set_visible(false);
+            self.next_then.set_visible(false);
+            *self.next_event.borrow_mut() = None;
+            return;
         }
         match st.state {
             State::Soon => {
@@ -1634,9 +1905,11 @@ impl Drawer {
         let (s0, s1) = view::day_bounds(day, &timed, cfg, zone);
         let view = self.view.get();
         let minute = now / 60;
+        let day_quiet = offset == 0 && agenda::quiet_now(&s.events, now, s.quiet).is_some();
         let sig = format!(
-            "{view:?}|{offset}|{minute}|{s0}|{s1}|{:?}|{}|{loaded:?}|{}|{}",
+            "{view:?}|{offset}|{minute}|{s0}|{s1}|{:?}|{:?}|{day_quiet}|{}|{loaded:?}|{}|{}",
             s.focus,
+            s.quiet,
             timed.len(),
             s.google,
             self.connected.get()
@@ -1660,6 +1933,7 @@ impl Drawer {
         self.strip_aside.set_label(&match offset.signum() {
             // Not known yet is not free.
             0 | 1 if !ready => span,
+            0 if day_quiet => format!("{span} \u{b7} QUIET"),
             0 => format!("{span} \u{b7} {} FREE LEFT", minutes(free).to_uppercase()),
             1 => format!("{span} \u{b7} {} FREE", minutes(free).to_uppercase()),
             _ => span,
@@ -1678,6 +1952,7 @@ impl Drawer {
             },
             next: agenda::upcoming(&s.events, now).map(|e| e.key()),
             focus: s.focus.filter(|f| f.running(now)),
+            quiet: day_quiet,
             open: s.google.then_some(&self.tx),
         };
         match view {
@@ -1710,7 +1985,10 @@ impl Drawer {
                 (false, None) => kind.to_string(),
             };
             let kind = label(&note, &["kind"]);
-            if e.end <= now {
+            if day_quiet && e.meeting() {
+                t.add_css_class("silenced");
+                title.add_css_class("silenced");
+            } else if e.end <= now {
                 t.add_css_class("past");
                 title.add_css_class("past");
             } else if e.running(now) {
@@ -2328,13 +2606,19 @@ impl Drawer {
                 self.focus_count.set_visible(false);
                 self.focus_btn.remove_css_class("danger");
                 self.focus_btn.set_label("Start focus block");
-                match agenda::focus_plan(&s.events, now, cfg, zone) {
+                match agenda::focus_plan(&s.events, now, s.quiet, cfg, zone) {
                     Ok(p) => {
                         self.focus_aside.set_label(&format!("{} MIN", p.minutes()));
+                        let quiet_on = agenda::quiet_now(&s.events, now, s.quiet).is_some();
                         let mut text = match &p.before {
                             Some(e) => format!(
                                 "Free until {}: {} min of focus, warned at {}.",
                                 hhmm(e.start, zone),
+                                p.minutes(),
+                                hhmm(p.end, zone)
+                            ),
+                            None if quiet_on => format!(
+                                "Calendar is quiet: {} min of focus, until {}.",
                                 p.minutes(),
                                 hhmm(p.end, zone)
                             ),

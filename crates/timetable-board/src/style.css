@@ -10,6 +10,39 @@
 .header .chip.own { color: alpha(@ba_go, 0.85); background: alpha(@ba_go, 0.08); font-weight: normal; }
 
 .allday { color: @ba_violet; font-size: 11.5px; }
+/* Quiet banner and inline preset picker. */
+.quiet-banner {
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 11px;
+  border: 1px solid @ba_border;
+  background: alpha(@ba_idle, 0.1);
+}
+.quiet-banner.away {
+  border-color: alpha(@ba_violet, 0.45);
+  background: alpha(@ba_violet, 0.1);
+}
+.quiet-banner.manual {
+  border-color: alpha(@ba_idle, 0.4);
+  background: alpha(@ba_idle, 0.1);
+}
+.quiet-banner .banner-text { color: @ba_bright; }
+.quiet-picker {
+  background: @ba_menu;
+  border: 1px solid @ba_border;
+  border-radius: 9px;
+  padding: 6px 10px;
+}
+.actions.view button.away-on {
+  border-color: alpha(@ba_violet, 0.7);
+  background: alpha(@ba_violet, 0.14);
+  color: @ba_violet;
+}
+.actions.view button.quiet-on {
+  border-color: alpha(@ba_idle, 0.7);
+  background: alpha(@ba_idle, 0.16);
+  color: @ba_bright;
+}
 /* A warning; an error is @ba_stop (look.css). */
 .notice { color: @ba_caution; }
 
@@ -28,6 +61,7 @@
 }
 .t-label.caution { color: @ba_caution; }
 .t-label.stop { color: @ba_stop; }
+.t-label.violet { color: @ba_violet; }
 .t-label.own { color: alpha(@ba_go, 0.85); }
 .t-label.day-name { min-width: 92px; }
 
@@ -44,6 +78,7 @@
 .card.caution { border-color: alpha(@ba_caution, 0.45); background: mix(@ba_tile, @ba_caution, 0.06); }
 .card.stop { border-color: alpha(@ba_stop, 0.5); background: mix(@ba_tile, @ba_stop, 0.07); }
 .card.own { border-color: alpha(@ba_go, 0.3); background: mix(@ba_tile, @ba_go, 0.04); }
+.card.quiet { border-color: alpha(@ba_violet, 0.32); background: mix(@ba_tile, @ba_violet, 0.04); }
 .event-title { font-size: 15px; font-weight: bold; }
 .when { color: @ba_dim; font-size: 11.5px; }
 .then { color: @ba_dim; font-size: 11px; }
@@ -65,6 +100,12 @@
   padding: 0 5px;
 }
 .daystrip .ev.past { background: alpha(@ba_accent, 0.14); color: @ba_dim; }
+.daystrip .ev.silenced {
+  background: alpha(@ba_idle, 0.14);
+  border: 1px dashed alpha(@ba_idle, 0.45);
+  color: @ba_idle;
+  text-decoration-line: line-through;
+}
 .daystrip .ev.next { background: @ba_caution; color: @ba_ink; font-weight: bold; }
 .daystrip .ev.current { background: @ba_accent; color: @ba_ink; font-weight: bold; }
 /* Your own time: soft green, never urgent. */
@@ -169,6 +210,7 @@
 /* ---- the rest of today ---- */
 .rows .time { color: @ba_dim; font-feature-settings: "tnum"; }
 .rows .past { color: @ba_idle; }
+.rows .silenced { color: @ba_idle; opacity: 0.6; text-decoration-line: line-through; }
 .rows .current { color: @ba_accent; font-weight: bold; }
 .rows .kind { color: @ba_dim; font-size: 11px; }
 .rows .own { color: alpha(@ba_go, 0.85); }
