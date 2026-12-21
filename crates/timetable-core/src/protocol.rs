@@ -27,6 +27,15 @@ pub enum FocusAction {
     Toggle,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum QuietAction {
+    On,
+    Off,
+    Auto,
+    Toggle,
+}
+
 /// Which view the drawer opens on: the day (the default) or the month.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -89,6 +98,13 @@ pub enum Request {
     Refresh,
     Focus {
         action: FocusAction,
+    },
+    /// Turns manual quiet on, off (overriding an active away event for the
+    /// day), back to auto, or toggles it.
+    Quiet {
+        action: QuietAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
     },
     /// Stops the daemon and the drawer (`timetable restart`, an upgrade).
     Quit,
@@ -228,6 +244,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s, r#"{"cmd":"focus","action":"toggle"}"#);
+        let s = serde_json::to_string(&Request::Quiet {
+            action: QuietAction::On,
+            until: Some(123),
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"cmd":"quiet","action":"on","until":123}"#);
+        let r: Request = serde_json::from_str(r#"{"cmd":"quiet","action":"off"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Quiet {
+                action: QuietAction::Off,
+                until: None
+            }
+        );
         let r: Request = serde_json::from_str(r#"{"cmd":"join"}"#).unwrap();
         assert_eq!(
             r,

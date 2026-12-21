@@ -24,6 +24,10 @@ pub struct Event {
     /// for you and counts as free.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// An event you own whose title matches `calendar.away` (PTO, OOO,
+    /// Vacation): while it runs, Timetable stays quiet unless overridden.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
     /// What you answered the invitation.
     #[serde(default, skip_serializing_if = "Answer::is_yes")]
     pub answer: Answer,
@@ -84,10 +88,10 @@ impl Event {
         !self.all_day
     }
 
-    /// A timed event that is not your own time: it can be next, call for
-    /// you and make you busy.
+    /// A timed event that is not your own time or an away block: it can be
+    /// next, call for you and make you busy.
     pub fn meeting(&self) -> bool {
-        self.timed() && !self.own
+        self.timed() && !self.own && !self.away
     }
 
     pub fn running(&self, now: i64) -> bool {
@@ -105,6 +109,38 @@ pub struct Focus {
 impl Focus {
     pub fn running(&self, now: i64) -> bool {
         now < self.end
+    }
+}
+
+/// Whether Timetable stays quiet on its own, is muted manually, or
+/// temporarily overrides an active away event.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Quiet {
+    /// Follow `calendar.away` events automatically.
+    #[default]
+    Auto,
+    /// Manually muted until `until` (Unix seconds), or until turned off.
+    On {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+    },
+    /// Ignore active `calendar.away` events until `until`.
+    Override { until: i64 },
+}
+
+impl Quiet {
+    /// Normalizes an expired manual mute or override back to `Auto`.
+    pub fn active(self, now: i64) -> Quiet {
+        match self {
+            Quiet::On { until: Some(t) } if now >= t => Quiet::Auto,
+            Quiet::Override { until: t } if now >= t => Quiet::Auto,
+            other => other,
+        }
+    }
+
+    pub fn is_auto(&self) -> bool {
+        *self == Quiet::Auto
     }
 }
 
@@ -149,6 +185,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub cached: bool,
     pub focus: Option<Focus>,
+    /// Manual quiet state or away override.
+    #[serde(default, skip_serializing_if = "Quiet::is_auto")]
+    pub quiet: Quiet,
     /// Keys (`uid@start`) of events Join opened, so the bar stops calling
     /// for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

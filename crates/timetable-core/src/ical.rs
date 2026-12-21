@@ -85,6 +85,9 @@ pub struct RawEvent {
     pub others: usize,
     /// `TRANSP:TRANSPARENT`: shown as free.
     pub transparent: bool,
+    /// Organized by someone other than the calendar owner (excluding
+    /// Google's unknown-organizer stand-in).
+    pub external: bool,
     /// The meeting link and its kind (`zoom`, `meet`, ...).
     pub link: Option<String>,
     pub kind: Option<String>,
@@ -451,12 +454,12 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
             if comp.eq_ignore_ascii_case("VEVENT") && stack.len() == 1 {
                 if let Some(mut e) = ev.take() {
                     owner = owner.or_else(|| named_owner(&feed));
-                    if e.others == 0
-                        && owner.is_some()
+                    let external = owner.is_some()
                         && organizer
                             .as_ref()
-                            .is_some_and(|o| owner.as_ref() != Some(o) && o != UNKNOWN_ORGANIZER)
-                    {
+                            .is_some_and(|o| owner.as_ref() != Some(o) && o != UNKNOWN_ORGANIZER);
+                    e.external = external;
+                    if e.others == 0 && external {
                         e.others = 1;
                     }
                     if e.dtstart.is_none() {
@@ -689,16 +692,14 @@ mod tests {
         };
         let me = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com";
         let e = cal(&format!("ORGANIZER:mailto:boss@example.com\n{me}"));
-        assert_eq!((e.others, e.listed), (1, true));
-        // My own event, and one Google imported.
-        assert_eq!(
-            cal(&format!("ORGANIZER:mailto:Me@example.com\n{me}")).others,
-            0
-        );
-        assert_eq!(
-            cal("ORGANIZER:mailto:unknownorganizer@calendar.google.com").others,
-            0
-        );
+        assert_eq!((e.others, e.listed, e.external), (1, true, true));
+        // My own event, a solo event with no organizer, and one Google imported.
+        let own = cal(&format!("ORGANIZER:mailto:Me@example.com\n{me}"));
+        assert_eq!((own.others, own.external), (0, false));
+        let solo = cal("SUMMARY:Nate PTO");
+        assert_eq!((solo.others, solo.external), (0, false));
+        let imported = cal("ORGANIZER:mailto:unknownorganizer@calendar.google.com");
+        assert_eq!((imported.others, imported.external), (0, false));
     }
 
     #[test]

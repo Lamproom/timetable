@@ -48,6 +48,10 @@ pub struct CalendarConfig {
     /// Titles that are your own time even with others invited (`Lunch`),
     /// matched case-insensitively anywhere in the title.
     pub own_time: Vec<String>,
+    /// Titles of events you own that put Timetable into quiet mode while
+    /// they run (`["PTO", "OOO", "Vacation"]`), matched case-insensitively
+    /// anywhere in the title.
+    pub away: Vec<String>,
     /// The first column of the month: `sunday` or `monday`.
     pub week_start: String,
 }
@@ -64,6 +68,7 @@ impl Default for CalendarConfig {
             past_days: 1,
             future_days: 14,
             own_time: vec![],
+            away: vec![],
             week_start: "sunday".into(),
         }
     }
@@ -138,6 +143,8 @@ pub struct BarConfig {
     pub icon_in: String,
     pub icon_focus: String,
     pub icon_own: String,
+    /// Shown before the text when quiet or away.
+    pub icon_quiet: String,
     /// Shown before the clock when the calendar cannot be reached.
     pub icon_offline: String,
     /// The bar's layer-shell namespace, for anchoring the drawer.
@@ -159,6 +166,7 @@ impl Default for BarConfig {
             icon_in: "\u{f0849}".into(),
             icon_focus: "\u{f051b}".into(),
             icon_own: "\u{f032a}".into(),
+            icon_quiet: "\u{f009b}".into(),
             icon_offline: "\u{f0164}".into(),
             namespace: "waybar".into(),
         }
@@ -602,5 +610,17 @@ mod tests {
     fn zones_resolve() {
         let c = Config::parse("[clock]\nzone = \"America/Chicago\"\n").unwrap();
         assert_eq!(c.local_zone(), chrono_tz::America::Chicago);
+    }
+
+    #[test]
+    fn away_and_quiet_icon_parse() {
+        let c = Config::parse(
+            "[calendar]\naway = [\"PTO\", \"OOO\", \"Vacation\"]\n[bar]\nicon_quiet = \"Q\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.calendar.away, vec!["PTO", "OOO", "Vacation"]);
+        assert_eq!(c.bar.icon_quiet, "Q");
+        assert!(Config::default().calendar.away.is_empty());
+        assert_eq!(Config::default().bar.icon_quiet, "\u{f009b}");
     }
 }

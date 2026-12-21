@@ -345,6 +345,7 @@ fn occurrence(
     local: Tz,
     fallback: Option<&RawEvent>,
     recur: Option<(i64, bool)>,
+    away_pats: &[String],
 ) -> Event {
     let (start, end, all_day) = match len {
         Length::Days(n) => {
@@ -381,16 +382,22 @@ fn occurrence(
         Some(m) if !e.listed => m.answer,
         _ => e.answer,
     };
+    let title = pick(&e.summary, fallback.map(|m| m.summary.as_str()));
+    let external = e.external || fallback.is_some_and(|m| m.external);
+    let away = !external && !away_pats.is_empty() && {
+        let lower = title.to_lowercase();
+        away_pats.iter().any(|p| lower.contains(p.as_str()))
+    };
     // An invitation not accepted came from someone, guests shown or not.
     let invited = answer != Answer::Yes;
-    let own = e.transparent || (others == 0 && link.is_none() && !invited);
+    let own = away || e.transparent || (others == 0 && link.is_none() && !invited);
     Event {
         uid: if e.uid.is_empty() {
             format!("{}-{}", e.summary, start)
         } else {
             e.uid.clone()
         },
-        title: pick(&e.summary, fallback.map(|m| m.summary.as_str())),
+        title,
         start,
         end,
         all_day,
@@ -398,6 +405,7 @@ fn occurrence(
         link,
         kind,
         own,
+        away,
         answer,
         recur: recur.map(|r| r.0),
         recur_day: recur.is_some_and(|r| r.1),
@@ -498,8 +506,20 @@ fn newest(feed: &Feed) -> Vec<&RawEvent> {
 
 /// Every occurrence overlapping `[from, to)`, sorted by start.
 pub fn expand(feed: &Feed, local: Tz, from: i64, to: i64) -> Expanded {
+    expand_with(feed, local, from, to, &[])
+}
+
+/// Every occurrence overlapping `[from, to)`, sorted by start, marking
+/// non-external events whose title matches any `away` substring (any case)
+/// as `away` and `own`.
+pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) -> Expanded {
     let started = Instant::now();
     let mut out = Expanded::default();
+    let away_pats: Vec<String> = away
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     let events = newest(feed);
     let mut masters: HashMap<&str, &RawEvent> = HashMap::new();
     for &e in events.iter().filter(|e| e.recurrence_id.is_none()) {
@@ -540,6 +560,7 @@ pub fn expand(feed: &Feed, local: Tz, from: i64, to: i64) -> Expanded {
                 local,
                 master,
                 recur,
+                &away_pats,
             );
             if overlaps(&ev, from, to) {
                 out.events.push(ev);
@@ -630,14 +651,14 @@ pub fn expand(feed: &Feed, local: Tz, from: i64, to: i64) -> Expanded {
                         continue;
                     }
                     let at = local_instant(wall(s, zone) + by, zone);
-                    occurrence(c, at, len, local, Some(e), recur)
+                    occurrence(c, at, len, local, Some(e), recur, &away_pats)
                 }
                 None => {
                     if off(e, None) {
                         continue;
                     }
                     let len = periods.get(&s).map_or(len, |n| Length::Secs(*n));
-                    occurrence(e, s, len, local, None, recur)
+                    occurrence(e, s, len, local, None, recur, &away_pats)
                 }
             };
             if overlaps(&ev, from, to) {
@@ -1035,5 +1056,63 @@ mod tests {
         let (from, to) = window(at("2026-11-10 12:50"), Chicago, 1, 14);
         assert_eq!(from, at("2026-11-09 00:00"));
         assert_eq!(to, at("2026-11-25 00:00"));
+    }
+
+    #[test]
+    fn away_matches_owned_events_and_ignores_coworker_invites() {
+        let body = "\
+X-WR-CALNAME:me@example.com
+BEGIN:VEVENT
+UID:my-pto
+SUMMARY:Nate PTO
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261223
+END:VEVENT
+BEGIN:VEVENT
+UID:my-ooo
+SUMMARY:Out of office
+DTSTART;TZID=America/Chicago:20261221T090000
+DTEND;TZID=America/Chicago:20261221T170000
+END:VEVENT
+BEGIN:VEVENT
+UID:coworker
+SUMMARY:Alex PTO
+TRANSP:TRANSPARENT
+ORGANIZER:mailto:alex@example.com
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+END:VEVENT
+BEGIN:VEVENT
+UID:series
+SUMMARY:Team OOO
+ORGANIZER:mailto:boss@example.com
+DTSTART;TZID=America/Chicago:20261214T090000
+DTEND;TZID=America/Chicago:20261214T100000
+RRULE:FREQ=WEEKLY
+END:VEVENT
+BEGIN:VEVENT
+UID:series
+RECURRENCE-ID;TZID=America/Chicago:20261221T090000
+DTSTART;TZID=America/Chicago:20261221T100000
+DTEND;TZID=America/Chicago:20261221T110000
+END:VEVENT";
+        let f = parse(&cal(body), None);
+        let pats = vec!["PTO".into(), "OOO".into(), "Out of office".into()];
+        let x = expand_with(
+            &f,
+            Chicago,
+            at("2026-12-21 00:00"),
+            at("2026-12-22 00:00"),
+            &pats,
+        );
+        let by_uid = |id: &str| x.events.iter().find(|e| e.uid == id).unwrap();
+        assert!((by_uid("my-pto").away, by_uid("my-pto").own) == (true, true));
+        assert!((by_uid("my-ooo").away, by_uid("my-ooo").own) == (true, true));
+        assert!(!by_uid("coworker").away);
+        assert!(by_uid("coworker").own);
+        // Moved instance inherits external organizer from its master series.
+        assert!(!by_uid("series").away);
+        assert!(!by_uid("series").own);
     }
 }

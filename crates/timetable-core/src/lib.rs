@@ -12,6 +12,7 @@ pub mod links;
 pub mod model;
 pub mod paths;
 pub mod protocol;
+pub mod quiet;
 pub mod sys;
 pub mod text;
 pub mod transport;

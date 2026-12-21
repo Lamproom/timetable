@@ -5,8 +5,8 @@
 use chrono::{DateTime, NaiveDateTime};
 use chrono_tz::America::Chicago;
 use timetable_core::config::Config;
-use timetable_core::expand::{expand, local_instant, window};
-use timetable_core::model::Event;
+use timetable_core::expand::{expand, expand_with, local_instant, window};
+use timetable_core::model::{Event, Quiet};
 use timetable_core::{agenda, ical};
 
 const GOOGLE: &str = include_str!("../fixtures/google-anonymized.ics");
@@ -104,6 +104,7 @@ fn google_feed_agenda() {
         at("2026-11-10 12:00"),
         None,
         &[],
+        Quiet::Auto,
         true,
         true,
         &cfg,
@@ -118,6 +119,7 @@ fn google_feed_agenda() {
         at("2026-11-10 12:25"),
         None,
         &[],
+        Quiet::Auto,
         true,
         true,
         &cfg,
@@ -184,13 +186,14 @@ fn own_time_and_answers() {
     assert_eq!(get("Lunch").answer, Answer::Yes);
     // Own time is free: the 12:00 focus block runs to the crit at 13:00.
     let cfg = Config::default();
-    let p = agenda::focus_plan(&ev, at("2026-11-11 11:40"), &cfg, Chicago).unwrap();
+    let p = agenda::focus_plan(&ev, at("2026-11-11 11:40"), Quiet::Auto, &cfg, Chicago).unwrap();
     assert_eq!(p.before.unwrap().title, "Design crit");
     let s = agenda::status(
         &ev,
         at("2026-11-11 11:40"),
         None,
         &[],
+        Quiet::Auto,
         true,
         true,
         &cfg,
@@ -203,6 +206,7 @@ fn own_time_and_answers() {
         at("2026-11-11 11:25"),
         None,
         &[],
+        Quiet::Auto,
         true,
         true,
         &cfg,
@@ -212,7 +216,10 @@ fn own_time_and_answers() {
     assert_eq!(s.free_until, Some(at("2026-11-11 13:00")));
     // And it gets no reminders.
     let sent = std::collections::HashSet::new();
-    assert!(agenda::due_reminders(&ev, at("2026-11-11 11:25"), &[5], &sent, &[]).is_empty());
+    assert!(
+        agenda::due_reminders(&ev, at("2026-11-11 11:25"), &[5], &sent, &[], Quiet::Auto)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -228,6 +235,7 @@ fn edge_case_day() {
         at("2026-11-10 12:00"),
         None,
         &[],
+        Quiet::Auto,
         true,
         true,
         &cfg,
@@ -237,4 +245,21 @@ fn edge_case_day() {
     assert_eq!(s.free_until, Some(at("2026-11-10 14:00")));
     let j = agenda::join_target(&ev, at("2026-11-10 13:55"), &[], &cfg, Chicago).unwrap();
     assert_eq!(j.title, "Sprint review");
+    // With calendar.away matching the owned "Out of office" event, the day stays quiet.
+    let feed = ical::parse(EDGES, None);
+    let (from, to) = window(at("2026-11-10 12:00"), Chicago, 1, 14);
+    let away_ev = expand_with(&feed, Chicago, from, to, &["out of office".into()]).events;
+    let s = agenda::status(
+        &away_ev,
+        at("2026-11-10 13:55"),
+        None,
+        &[],
+        Quiet::Auto,
+        true,
+        true,
+        &cfg,
+        Chicago,
+    );
+    assert_eq!(s.state, agenda::State::Quiet);
+    assert_eq!(s.event.unwrap().title, "Out of office");
 }

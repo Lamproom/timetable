@@ -148,6 +148,11 @@ pub fn reminded_file() -> PathBuf {
     state_dir().join("reminded.json")
 }
 
+/// Manual quiet state or away override survives a daemon restart here.
+pub fn quiet_file() -> PathBuf {
+    state_dir().join("quiet.json")
+}
+
 /// The drawer's day view (`strip` or `timeline`), as last toggled.
 pub fn view_file() -> PathBuf {
     state_dir().join("view")

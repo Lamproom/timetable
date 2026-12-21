@@ -5,7 +5,7 @@
 
 use crate::config::Config;
 use crate::expand::{local_date, local_instant};
-use crate::model::{Event, Focus};
+use crate::model::{Event, Focus, Quiet};
 use chrono::{Datelike, Days, Months, NaiveDate, Weekday};
 use chrono_tz::Tz;
 use std::collections::HashSet;
@@ -27,6 +27,8 @@ pub enum State {
     Own,
     /// A focus block is running.
     Focus,
+    /// Calendar is quiet manually or because an away event is active.
+    Quiet,
     /// A calendar is set but has never been read.
     Offline,
 }
@@ -41,8 +43,33 @@ impl State {
             State::In => "in",
             State::Own => "own",
             State::Focus => "focus",
+            State::Quiet => "quiet",
             State::Offline => "offline",
         }
+    }
+}
+
+/// Why Timetable is quiet right now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuietReason {
+    Manual { until: Option<i64> },
+    Away(Event),
+}
+
+/// The active away event at `now`, preferring the latest end (then all-day).
+pub fn active_away(events: &[Event], now: i64) -> Option<&Event> {
+    events
+        .iter()
+        .filter(|e| e.away && e.running(now))
+        .max_by_key(|e| (e.end, e.all_day))
+}
+
+/// Whether reminders and bar alerts should stay quiet right now, and why.
+pub fn quiet_now(events: &[Event], now: i64, quiet: Quiet) -> Option<QuietReason> {
+    match quiet.active(now) {
+        Quiet::On { until } => Some(QuietReason::Manual { until }),
+        Quiet::Override { .. } => None,
+        Quiet::Auto => active_away(events, now).cloned().map(QuietReason::Away),
     }
 }
 
@@ -138,20 +165,34 @@ pub fn status(
     now: i64,
     focus: Option<&Focus>,
     joined: &[String],
+    quiet: Quiet,
     has_data: bool,
     configured: bool,
     cfg: &Config,
     zone: Tz,
 ) -> Status {
     let b = &cfg.bar;
-    let all = current(events, now);
-    let cur: Vec<&Event> = all.iter().copied().filter(|e| !e.own).collect();
-    let next = upcoming(events, now);
     let make = |state, event: Option<&Event>| Status {
         state,
         event: event.cloned(),
         free_until: None,
     };
+    if let Some(reason) = quiet_now(events, now, quiet) {
+        if focus.is_some_and(|f| f.running(now)) {
+            return make(State::Focus, None);
+        }
+        return Status {
+            state: State::Quiet,
+            event: match reason {
+                QuietReason::Away(e) => Some(e),
+                QuietReason::Manual { .. } => None,
+            },
+            free_until: None,
+        };
+    }
+    let all = current(events, now);
+    let cur: Vec<&Event> = all.iter().copied().filter(|e| !e.own && !e.away).collect();
+    let next = upcoming(events, now);
     let open = |e: &Event| joined.contains(&e.key());
     if let Some(c) = starting(events, now, cfg).into_iter().find(|e| !open(e)) {
         return make(State::Now, Some(c));
@@ -363,7 +404,13 @@ impl FocusPlan {
 /// A block from `now` until `focus.lead` minutes before the next event
 /// today, or `focus.minutes` long when nothing else is on today (and never
 /// into a meeting just past midnight). `Err` says why no block fits.
-pub fn focus_plan(events: &[Event], now: i64, cfg: &Config, zone: Tz) -> Result<FocusPlan, String> {
+pub fn focus_plan(
+    events: &[Event],
+    now: i64,
+    quiet: Quiet,
+    cfg: &Config,
+    zone: Tz,
+) -> Result<FocusPlan, String> {
     let f = &cfg.focus;
     let today = local_date(now, zone);
     // On a whole minute, so the block ends when the clock turns: the
@@ -371,8 +418,11 @@ pub fn focus_plan(events: &[Event], now: i64, cfg: &Config, zone: Tz) -> Result<
     let up = |t: i64| (t + 59).div_euclid(60) * 60;
     let free = up(now + f.minutes * 60);
     let until = |n: &Event| (n.start - f.lead * 60).div_euclid(60) * 60;
-    let next =
-        upcoming(events, now).filter(|n| local_date(n.start, zone) == today || until(n) < free);
+    let next = if quiet_now(events, now, quiet).is_some() {
+        None
+    } else {
+        upcoming(events, now).filter(|n| local_date(n.start, zone) == today || until(n) < free)
+    };
     let mut end = next.map_or(free, until);
     if f.max > 0 && end > now + f.max * 60 {
         end = up(now + f.max * 60);
@@ -395,7 +445,11 @@ pub fn focus_plan(events: &[Event], now: i64, cfg: &Config, zone: Tz) -> Result<
 }
 
 /// A running block that a later-added event now cuts into ends earlier.
-pub fn clamp_focus(focus: Focus, events: &[Event], now: i64, cfg: &Config) -> Focus {
+/// Ignored while quiet.
+pub fn clamp_focus(focus: Focus, events: &[Event], now: i64, quiet: Quiet, cfg: &Config) -> Focus {
+    if quiet_now(events, now, quiet).is_some() {
+        return focus;
+    }
     let lead = cfg.focus.lead * 60;
     let end = events
         .iter()
@@ -473,14 +527,19 @@ pub struct Reminder {
 
 /// Reminders whose time has come in the last 90 seconds and that were not
 /// sent yet. Late ones (the machine was asleep) are skipped, not sent late,
-/// and so are those for a meeting already joined and for your own time.
+/// and so are those for a meeting already joined, for your own time, and
+/// anything while quiet.
 pub fn due_reminders(
     events: &[Event],
     now: i64,
     minutes: &[i64],
     sent: &HashSet<String>,
     joined: &[String],
+    quiet: Quiet,
 ) -> Vec<Reminder> {
+    if quiet_now(events, now, quiet).is_some() {
+        return vec![];
+    }
     let mut out = vec![];
     for e in events
         .iter()
@@ -549,6 +608,7 @@ mod tests {
             at(now),
             None,
             &[],
+            Quiet::Auto,
             true,
             true,
             &Config::default(),
@@ -580,6 +640,7 @@ mod tests {
                 at(now),
                 None,
                 &standup,
+                Quiet::Auto,
                 true,
                 true,
                 &Config::default(),
@@ -596,7 +657,15 @@ mod tests {
         assert_eq!(st("13:55"), (State::Soon, Some("Sprint review".into())));
         assert_eq!(st("14:00"), (State::Now, Some("Sprint review".into())));
         // And no reminder for the one already open.
-        assert!(due_reminders(&d, at("12:59"), &[5, 1], &HashSet::new(), &standup).is_empty());
+        assert!(due_reminders(
+            &d,
+            at("12:59"),
+            &[5, 1],
+            &HashSet::new(),
+            &standup,
+            Quiet::Auto
+        )
+        .is_empty());
     }
 
     #[test]
@@ -606,6 +675,7 @@ mod tests {
             at("10:30"),
             None,
             &[],
+            Quiet::Auto,
             true,
             true,
             &Config::default(),
@@ -618,6 +688,7 @@ mod tests {
             at("17:30"),
             None,
             &[],
+            Quiet::Auto,
             true,
             true,
             &Config::default(),
@@ -638,6 +709,7 @@ mod tests {
             at("12:55"),
             Some(&f),
             &[],
+            Quiet::Auto,
             true,
             true,
             &Config::default(),
@@ -654,6 +726,7 @@ mod tests {
             at("13:01"),
             Some(&f),
             &[],
+            Quiet::Auto,
             true,
             true,
             &Config::default(),
@@ -665,6 +738,7 @@ mod tests {
             at("12:00"),
             None,
             &[],
+            Quiet::Auto,
             false,
             true,
             &Config::default(),
@@ -676,6 +750,7 @@ mod tests {
             at("12:00"),
             None,
             &[],
+            Quiet::Auto,
             false,
             false,
             &Config::default(),
@@ -738,22 +813,22 @@ mod tests {
     #[test]
     fn focus_blocks_fit_the_gap() {
         let cfg = Config::default();
-        let p = focus_plan(&day(), at("15:00"), &cfg, Chicago).unwrap();
+        let p = focus_plan(&day(), at("15:00"), Quiet::Auto, &cfg, Chicago).unwrap();
         assert_eq!(p.end, at("16:28"));
         assert_eq!(p.minutes(), 88);
         assert_eq!(p.before.unwrap().title, "Interview");
         // Nothing left today: the default length.
-        let p = focus_plan(&day(), at("17:10"), &cfg, Chicago).unwrap();
+        let p = focus_plan(&day(), at("17:10"), Quiet::Auto, &cfg, Chicago).unwrap();
         assert_eq!(p.minutes(), 50);
         // Started mid-minute, it still runs the whole length.
-        let p = focus_plan(&day(), at("17:10") + 40, &cfg, Chicago).unwrap();
+        let p = focus_plan(&day(), at("17:10") + 40, Quiet::Auto, &cfg, Chicago).unwrap();
         assert_eq!((p.minutes(), p.end), (50, at("18:01")));
         // Too close to the next one.
-        assert!(focus_plan(&day(), at("12:55"), &cfg, Chicago).is_err());
+        assert!(focus_plan(&day(), at("12:55"), Quiet::Auto, &cfg, Chicago).is_err());
         let mut cfg = Config::default();
         cfg.focus.max = 30;
         assert_eq!(
-            focus_plan(&day(), at("15:00"), &cfg, Chicago)
+            focus_plan(&day(), at("15:00"), Quiet::Auto, &cfg, Chicago)
                 .unwrap()
                 .minutes(),
             30
@@ -768,9 +843,17 @@ mod tests {
             end: at("16:28"),
         };
         let mut d = day();
-        assert_eq!(clamp_focus(f, &d, at("15:10"), &cfg), f);
+        assert_eq!(clamp_focus(f, &d, at("15:10"), Quiet::Auto, &cfg), f);
         d.push(ev("Surprise", "15:45", "16:00", false));
-        assert_eq!(clamp_focus(f, &d, at("15:10"), &cfg).end, at("15:43"));
+        assert_eq!(
+            clamp_focus(f, &d, at("15:10"), Quiet::Auto, &cfg).end,
+            at("15:43")
+        );
+        // While quiet, the new event does not clamp the focus block.
+        assert_eq!(
+            clamp_focus(f, &d, at("15:10"), Quiet::On { until: None }, &cfg),
+            f
+        );
     }
 
     #[test]
@@ -793,7 +876,17 @@ mod tests {
         let cfg = Config::default();
         let t = |evs: &[Event], now: &str, joined: &[&Event]| {
             let joined: Vec<String> = joined.iter().map(|e| e.key()).collect();
-            let s = status(evs, at(now), None, &joined, true, true, &cfg, Chicago);
+            let s = status(
+                evs,
+                at(now),
+                None,
+                &joined,
+                Quiet::Auto,
+                true,
+                true,
+                &cfg,
+                Chicago,
+            );
             let j = join_target(evs, at(now), &joined, &cfg, Chicago);
             if matches!(s.state, State::Now | State::Soon) {
                 let bar = s.event.unwrap();
@@ -840,7 +933,19 @@ mod tests {
             ev("Call", "14:00", "14:00", true),
             ev("Later", "16:00", "16:30", true),
         ];
-        let s = |now: &str| status(&d, at(now), None, &[], true, true, &cfg, Chicago);
+        let s = |now: &str| {
+            status(
+                &d,
+                at(now),
+                None,
+                &[],
+                Quiet::Auto,
+                true,
+                true,
+                &cfg,
+                Chicago,
+            )
+        };
         assert_eq!(s("13:55").state, State::Soon);
         assert_eq!(s("14:00").state, State::Now);
         assert_eq!(s("14:04").state, State::Now);
@@ -855,11 +960,11 @@ mod tests {
         let mut late = ev("Late call", "00:10", "00:40", true);
         late.start += 86400;
         late.end += 86400;
-        let p = focus_plan(&[late.clone()], at("23:40"), &cfg, Chicago).unwrap();
+        let p = focus_plan(&[late.clone()], at("23:40"), Quiet::Auto, &cfg, Chicago).unwrap();
         assert_eq!(p.end, at("23:40") + 28 * 60);
         assert_eq!(p.before.unwrap().title, "Late call");
         // Far enough into tomorrow, it changes nothing.
-        let p = focus_plan(&[late], at("22:00"), &cfg, Chicago).unwrap();
+        let p = focus_plan(&[late], at("22:00"), Quiet::Auto, &cfg, Chicago).unwrap();
         assert_eq!((p.minutes(), p.before), (50, None));
     }
 
@@ -867,18 +972,112 @@ mod tests {
     fn reminders_once_and_never_late() {
         let d = day();
         let mut sent = HashSet::new();
-        let r = due_reminders(&d, at("12:55"), &[5, 1], &sent, &[]);
+        let r = due_reminders(&d, at("12:55"), &[5, 1], &sent, &[], Quiet::Auto);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].minutes, 5);
         assert_eq!(r[0].event.title, "Standup");
         sent.insert(r[0].key.clone());
-        assert!(due_reminders(&d, at("12:55") + 30, &[5, 1], &sent, &[]).is_empty());
+        assert!(due_reminders(&d, at("12:55") + 30, &[5, 1], &sent, &[], Quiet::Auto).is_empty());
         assert_eq!(
-            due_reminders(&d, at("12:59"), &[5, 1], &sent, &[])[0].minutes,
+            due_reminders(&d, at("12:59"), &[5, 1], &sent, &[], Quiet::Auto)[0].minutes,
             1
         );
         // Woken at 12:57: the five-minute one is not sent late.
-        assert!(due_reminders(&d, at("12:57"), &[5, 1], &HashSet::new(), &[]).is_empty());
+        assert!(
+            due_reminders(&d, at("12:57"), &[5, 1], &HashSet::new(), &[], Quiet::Auto).is_empty()
+        );
+    }
+
+    #[test]
+    fn quiet_and_away_calm_the_bar_reminders_and_focus() {
+        let cfg = Config::default();
+        let mut d = day();
+        d.push(Event {
+            uid: "pto".into(),
+            title: "Nate PTO".into(),
+            start: at("00:00"),
+            end: at("00:00") + 86400,
+            all_day: true,
+            own: true,
+            away: true,
+            ..Default::default()
+        });
+        let s = status(
+            &d,
+            at("13:00"),
+            None,
+            &[],
+            Quiet::Auto,
+            true,
+            true,
+            &cfg,
+            Chicago,
+        );
+        assert_eq!(s.state, State::Quiet);
+        assert_eq!(s.event.unwrap().title, "Nate PTO");
+        // Focus still displays over quiet.
+        let f = Focus {
+            start: at("12:00"),
+            end: at("14:00"),
+        };
+        let s = status(
+            &d,
+            at("13:00"),
+            Some(&f),
+            &[],
+            Quiet::Auto,
+            true,
+            true,
+            &cfg,
+            Chicago,
+        );
+        assert_eq!(s.state, State::Focus);
+        // Reminders are silenced while away, and focus ignores meetings.
+        assert!(
+            due_reminders(&d, at("12:55"), &[5, 1], &HashSet::new(), &[], Quiet::Auto).is_empty()
+        );
+        let p = focus_plan(&d, at("12:55"), Quiet::Auto, &cfg, Chicago).unwrap();
+        assert_eq!((p.minutes(), p.before), (50, None));
+        // Overriding away resumes normal meetings and reminders.
+        let ov = Quiet::Override {
+            until: at("00:00") + 86400,
+        };
+        let s = status(&d, at("13:00"), None, &[], ov, true, true, &cfg, Chicago);
+        assert_eq!(s.state, State::Now);
+        assert_eq!(
+            due_reminders(&d, at("12:55"), &[5, 1], &HashSet::new(), &[], ov).len(),
+            1
+        );
+        // Manual quiet without any away event.
+        let s = status(
+            &day(),
+            at("13:00"),
+            None,
+            &[],
+            Quiet::On {
+                until: Some(at("18:00")),
+            },
+            true,
+            true,
+            &cfg,
+            Chicago,
+        );
+        assert_eq!((s.state, s.event), (State::Quiet, None));
+        // Expired manual quiet normalizes to Auto.
+        let s = status(
+            &day(),
+            at("13:00"),
+            None,
+            &[],
+            Quiet::On {
+                until: Some(at("12:00")),
+            },
+            true,
+            true,
+            &cfg,
+            Chicago,
+        );
+        assert_eq!(s.state, State::Now);
     }
 
     #[test]
