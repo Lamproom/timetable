@@ -52,8 +52,26 @@ pub struct CalendarConfig {
     /// they run (`["PTO", "OOO", "Vacation"]`), matched case-insensitively
     /// anywhere in the title.
     pub away: Vec<String>,
+    /// Extra calendars watched only for events matching `match`, treated as
+    /// away time without showing the rest of the calendar.
+    pub away_feeds: Vec<AwayFeedConfig>,
     /// The first column of the month: `sunday` or `monday`.
     pub week_start: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AwayFeedConfig {
+    /// A command (run with `sh -c`) that prints the feed's address.
+    pub url_command: String,
+    /// The address itself. `url_command` keeps it out of this file.
+    pub url: String,
+    /// A local `.ics` file, read instead of fetching.
+    pub file: String,
+    /// Titles that mark away time on this feed, matched case-insensitively
+    /// anywhere in the title.
+    #[serde(rename = "match")]
+    pub titles: Vec<String>,
 }
 
 impl Default for CalendarConfig {
@@ -69,6 +87,7 @@ impl Default for CalendarConfig {
             future_days: 14,
             own_time: vec![],
             away: vec![],
+            away_feeds: vec![],
             week_start: "sunday".into(),
         }
     }
@@ -363,6 +382,24 @@ impl Config {
         if self.calendar.file.contains("://") {
             return Err("calendar.file is a path; an address goes in calendar.url".into());
         }
+        for (i, f) in self.calendar.away_feeds.iter().enumerate() {
+            if f.file.contains("://") {
+                return Err("calendar.away_feeds: file is a path; an address goes in url".into());
+            }
+            if f.file.trim().is_empty()
+                && f.url.trim().is_empty()
+                && f.url_command.trim().is_empty()
+            {
+                return Err(format!(
+                    "calendar.away_feeds[{i}]: set file, url or url_command"
+                ));
+            }
+            if !f.titles.iter().any(|t| !t.trim().is_empty()) {
+                return Err(format!(
+                    "calendar.away_feeds[{i}]: match must list at least one title"
+                ));
+            }
+        }
         if !self.clock.zone.is_empty() && self.clock.zone.parse::<Tz>().is_err() {
             return Err(format!("clock.zone: unknown zone `{}`", self.clock.zone));
         }
@@ -622,5 +659,35 @@ mod tests {
         assert_eq!(c.bar.icon_quiet, "Q");
         assert!(Config::default().calendar.away.is_empty());
         assert_eq!(Config::default().bar.icon_quiet, "\u{f009b}");
+    }
+
+    #[test]
+    fn away_feeds_validate_and_hide_addresses() {
+        let ok = Config::parse(
+            "[[calendar.away_feeds]]\nurl_command = \"broker get TIMETABLE_PTO_URL\"\nmatch = [\"Nate PTO\"]\n[[calendar.away_feeds]]\nfile = \"/tmp/pto.ics\"\nmatch = [\"Nate OOO\", \"Nate Vacation\"]\n",
+        )
+        .unwrap();
+        assert_eq!(ok.calendar.away_feeds.len(), 2);
+        assert_eq!(
+            ok.calendar.away_feeds[0].url_command,
+            "broker get TIMETABLE_PTO_URL"
+        );
+        assert_eq!(ok.calendar.away_feeds[0].titles, vec!["Nate PTO"]);
+        assert_eq!(ok.calendar.away_feeds[1].file, "/tmp/pto.ics");
+
+        assert!(Config::parse("[[calendar.away_feeds]]\nmatch = [\"Nate PTO\"]\n").is_err());
+        assert!(Config::parse("[[calendar.away_feeds]]\nfile = \"/tmp/pto.ics\"\n").is_err());
+        assert!(Config::parse(
+            "[[calendar.away_feeds]]\nfile = \"/tmp/pto.ics\"\nmatch = [\"   \"]\n"
+        )
+        .is_err());
+        for bad in [
+            "[[calendar.away_feeds]]\nfile = \"https://x.example/ical/private-S3CR3T/basic.ics\"\nmatch = [\"Nate PTO\"]\n",
+            "[[calendar.away_feeds]]\nurl = \"https://x.example/ical/private-S3CR3T/basic.ics\"\n",
+            "[[calendar.away_feeds]]\nurl = \"https://x.example/ical/private-S3CR3T/basic.ics\nmatch = [\"Nate PTO\"]\n",
+        ] {
+            let e = Config::parse(bad).unwrap_err();
+            assert!(!e.contains("S3CR3T") && !e.contains("x.example"), "{e}");
+        }
     }
 }

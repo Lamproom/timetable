@@ -17,17 +17,21 @@ use std::time::{Duration, Instant};
 /// busy work calendar.
 pub const MAX_BYTES: u64 = 96 * 1024 * 1024;
 
-pub fn source(cfg: &Config) -> Source {
-    let c = &cfg.calendar;
-    if !c.file.trim().is_empty() {
+pub fn source_of(file: &str, url: &str, url_command: &str) -> Source {
+    if !file.trim().is_empty() {
         Source::File
-    } else if !c.url.trim().is_empty() {
+    } else if !url.trim().is_empty() {
         Source::Url
-    } else if !c.url_command.trim().is_empty() {
+    } else if !url_command.trim().is_empty() {
         Source::Command
     } else {
         Source::None
     }
+}
+
+pub fn source(cfg: &Config) -> Source {
+    let c = &cfg.calendar;
+    source_of(&c.file, &c.url, &c.url_command)
 }
 
 /// Where the feed is, once the command has run.
@@ -162,15 +166,20 @@ fn run_command(cmd: &str, limit: Duration) -> Result<String> {
     normalize(line)
 }
 
+/// Finds a feed from its configured file, address, or command.
+pub fn locate_feed(file: &str, url: &str, url_command: &str) -> Result<Location> {
+    match source_of(file, url, url_command) {
+        Source::File => Ok(Location::File(crate::paths::expand(file))),
+        Source::Url => Ok(Location::Url(normalize(url)?)),
+        Source::Command => Ok(Location::Url(run_url_command(url_command)?)),
+        Source::None => Err(anyhow!("no calendar is configured")),
+    }
+}
+
 /// Finds the feed: a file, the configured address, or the command's.
 pub fn locate(cfg: &Config) -> Result<Location> {
     let c = &cfg.calendar;
-    match source(cfg) {
-        Source::File => Ok(Location::File(crate::paths::expand(&c.file))),
-        Source::Url => Ok(Location::Url(normalize(&c.url)?)),
-        Source::Command => Ok(Location::Url(run_url_command(&c.url_command)?)),
-        Source::None => Err(anyhow!("no calendar is configured")),
-    }
+    locate_feed(&c.file, &c.url, &c.url_command)
 }
 
 /// Percent-decodes.
@@ -387,6 +396,12 @@ mod tests {
         assert_eq!(source(&c), Source::Command);
         c.calendar.file = "/tmp/a.ics".into();
         assert_eq!(source(&c), Source::File);
+        assert_eq!(source_of("", "https://example.com/a.ics", ""), Source::Url);
+        assert_eq!(
+            locate_feed("", "webcal://example.com/a.ics", "").unwrap(),
+            Location::Url("https://example.com/a.ics".into())
+        );
+        assert!(locate_feed("", "", "").is_err());
     }
 
     #[cfg(unix)]

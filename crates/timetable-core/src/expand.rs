@@ -509,6 +509,40 @@ pub fn expand(feed: &Feed, local: Tz, from: i64, to: i64) -> Expanded {
     expand_with(feed, local, from, to, &[])
 }
 
+/// Expands a secondary calendar strictly for events whose title contains any
+/// `titles` substring (any case), without filtering on external organizer.
+/// Matched events are marked `away` and `own`, and get a prefixed UID so they
+/// never collide with the primary calendar or produce a wrong Google `eid`.
+pub fn expand_away_feed(
+    feed: &Feed,
+    local: Tz,
+    from: i64,
+    to: i64,
+    titles: &[String],
+    tag: usize,
+) -> Expanded {
+    let pats: Vec<String> = titles
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if pats.is_empty() {
+        return Expanded::default();
+    }
+    let mut x = expand(feed, local, from, to);
+    x.events.retain(|e| {
+        let lower = e.title.to_lowercase();
+        pats.iter().any(|p| lower.contains(p.as_str()))
+    });
+    for e in &mut x.events {
+        e.away = true;
+        e.own = true;
+        let raw = e.uid.trim_end_matches("@google.com");
+        e.uid = format!("away-{tag}:{raw}");
+    }
+    x
+}
+
 /// Every occurrence overlapping `[from, to)`, sorted by start, marking
 /// non-external events whose title matches any `away` substring (any case)
 /// as `away` and `own`.
@@ -1114,5 +1148,53 @@ END:VEVENT";
         // Moved instance inherits external organizer from its master series.
         assert!(!by_uid("series").away);
         assert!(!by_uid("series").own);
+    }
+
+    #[test]
+    fn away_feed_matches_external_organizer_and_prefixes_uid() {
+        let body = "\
+BEGIN:VEVENT
+UID:abc123@google.com
+SUMMARY:Nate PTO
+ORGANIZER:mailto:hr@example.com
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261223
+END:VEVENT
+BEGIN:VEVENT
+UID:other1@google.com
+SUMMARY:Alex PTO
+ORGANIZER:mailto:hr@example.com
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+END:VEVENT
+BEGIN:VEVENT
+UID:other2@google.com
+SUMMARY:Sarah Vacation
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+END:VEVENT
+BEGIN:VEVENT
+UID:gone@google.com
+SUMMARY:Nate PTO
+STATUS:CANCELLED
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+END:VEVENT";
+        let f = parse(&cal(body), None);
+        let x = expand_away_feed(
+            &f,
+            Chicago,
+            at("2026-12-21 00:00"),
+            at("2026-12-22 00:00"),
+            &["nate pto".into()],
+            0,
+        );
+        assert_eq!(x.events.len(), 1);
+        let e = &x.events[0];
+        assert_eq!(e.title, "Nate PTO");
+        assert!(e.away);
+        assert!(e.own);
+        assert_eq!(e.uid, "away-0:abc123");
+        assert_eq!(crate::links::google_id(&e.uid), None);
     }
 }
