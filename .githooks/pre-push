@@ -5,17 +5,19 @@
 #
 #   cp ../bar-anchor/tools/pre-push .githooks/pre-push
 #
-# Before a push: rustfmt, then clippy for every platform this repo must build
-# on (`checked` in docs/assets/suite.toml, else `platforms`; all three when
-# there is neither), so a format slip or a Windows or macOS break shows up
-# here instead of in CI. The platform this runs on is checked natively; the
-# others with --target.
+# Since there is no GitHub Actions CI, this hook is the gate before every push:
+#   - On v* tag pushes, checks Cargo.toml (and any release.toml extra_version_checks).
+#   - Skips build/test checks when a push changes only docs/artwork/metadata.
+#   - Runs rustfmt, clippy for every claimed platform, host cargo test,
+#     optional Windows tests under wine (PREPUSH_WINE_TESTS=1), and cargo deny
+#     (bans, licenses, sources) when deny.toml and cargo-deny are present.
+#
 # Turned on per clone with `git config core.hooksPath .githooks`.
-# Needs `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin` and,
-# for crates with C code, mingw-w64-gcc.
-# What one repo needs on top (cross compilers for C code, such as
-# CC_aarch64_apple_darwin and CFLAGS_aarch64_apple_darwin) goes in
-# .githooks/env, which this sources, so the hook itself stays a verbatim copy.
+# Per-repo overrides go in .githooks/env (sourced below):
+#   PREPUSH_PLATFORMS="linux"   override docs/assets/suite.toml platforms
+#   PREPUSH_WINE_TESTS=1        also run Windows tests under wine
+#   PREPUSH_SKIP_TESTS=1        skip host cargo test
+#   PREPUSH_TEST_ARGS="..."     extra args passed to host cargo test
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 if [[ -f .githooks/env ]]; then
@@ -24,25 +26,93 @@ if [[ -f .githooks/env ]]; then
   . .githooks/env
   set +a
 fi
+
+zero=0000000000000000000000000000000000000000
+need_checks=1
+
+# When git invokes pre-push, stdin carries: <local_ref> <local_sha> <remote_ref> <remote_sha>
+if [[ ! -t 0 ]]; then
+  mapfile -t refs
+  if (( ${#refs[@]} > 0 )); then
+    code_changed=0
+    for line in "${refs[@]}"; do
+      [[ -n $line ]] || continue
+      read -r _local_ref local_sha remote_ref remote_sha <<<"$line"
+      [[ $local_sha == "$zero" ]] && continue
+      # Validate v* tag version against the tagged commit.
+      if [[ $remote_ref == refs/tags/v* ]]; then
+        tag="${remote_ref#refs/tags/}"
+        ver="${tag#v}"
+        python3 - "$local_sha" "$ver" "$tag" <<'PY'
+import re, subprocess, sys, tomllib
+
+sha, ver, tag = sys.argv[1:4]
+cargo_text = subprocess.check_output(["git", "show", f"{sha}:Cargo.toml"], text=True)
+cargo = tomllib.loads(cargo_text)
+cv = (
+    cargo.get("workspace", {}).get("package", {}).get("version")
+    or cargo.get("package", {}).get("version")
+)
+if cv != ver:
+    sys.exit(f"error: tag {tag} does not match Cargo.toml version {cv}")
+
+chk = subprocess.run(["git", "show", f"{sha}:release.toml"], capture_output=True, text=True)
+if chk.returncode == 0:
+    cfg = tomllib.loads(chk.stdout)
+    for item in cfg.get("extra_version_checks", []):
+        rel, pat = item["file"], item["regex"]
+        text = subprocess.check_output(["git", "show", f"{sha}:{rel}"], text=True)
+        m = re.search(pat, text)
+        if not m or m.group(1) != ver:
+            got = m.group(1) if m else "<no match>"
+            sys.exit(f"error: tag {tag} does not match {rel} ({got})")
+PY
+      fi
+      if [[ $remote_sha == "$zero" ]]; then
+        files="$(git ls-tree -r --name-only "$local_sha")"
+      else
+        files="$(git diff --name-only "$remote_sha" "$local_sha")"
+      fi
+      if [[ -n $files ]] && grep -qvE '(\.md$|^docs/|^Pictures/|^artwork/|^LICENSE$|^AGENTS\.md$)' <<<"$files"; then
+        code_changed=1
+      fi
+    done
+    if (( code_changed == 0 )); then
+      echo "pre-push: docs only, skipping build" >&2
+      need_checks=0
+    fi
+  fi
+fi
+
+(( need_checks == 1 )) || exit 0
+
 echo "pre-push: rustfmt" >&2
 if ! cargo fmt --all --check; then
   echo "error: code is not formatted; run cargo fmt --all and commit" >&2
   exit 1
 fi
+
 suite=docs/assets/suite.toml
-if [[ -f $suite ]]; then
+if [[ -n ${PREPUSH_PLATFORMS:-} ]]; then
+  platforms="$PREPUSH_PLATFORMS"
+elif [[ -f $suite ]]; then
   platforms="$(python3 -c 'import sys, tomllib; t = tomllib.load(open(sys.argv[1], "rb")); print(" ".join(t.get("checked") or t.get("platforms", [])))' "$suite")"
 else
   platforms="linux windows macos"
 fi
+
 case "$(uname -s)" in
   Linux) host=linux ;;
   Darwin) host=macos ;;
   MINGW* | MSYS* | CYGWIN*) host=windows ;;
   *) host= ;;
 esac
+
 run=()
-command -v lowprio >/dev/null && run=(lowprio)
+if command -v lowprio >/dev/null 2>&1; then
+  run=(env LOWPRIO_HERE=1 lowprio)
+fi
+
 for p in $platforms; do
   case $p in
     linux) target=x86_64-unknown-linux-gnu ;;
@@ -54,9 +124,9 @@ for p in $platforms; do
   if [[ $p == "$host" ]]; then
     target=
   elif [[ $p == linux ]]; then
-    # Cross-checking Linux needs its C libraries; CI builds it instead.
+    # Cross-checking Linux needs its C libraries.
     continue
-  elif ! rustup target list --installed | grep -qx "$target"; then
+  elif ! grep -qx "$target" <<<"$(rustup target list --installed)"; then
     echo "pre-push: skipped $p; run rustup target add $target to check it" >&2
     continue
   fi
@@ -65,4 +135,33 @@ for p in $platforms; do
     echo "error: the $p build is broken; fix it before pushing" >&2
     exit 1
   fi
+  if [[ $p == "$host" && ${PREPUSH_SKIP_TESTS:-} != 1 ]]; then
+    extra_test_args=()
+    [[ -z ${PREPUSH_TEST_ARGS:-} ]] || read -r -a extra_test_args <<<"$PREPUSH_TEST_ARGS"
+    echo "pre-push: tests for $p (host)" >&2
+    if ! ${run[@]+"${run[@]}"} cargo test --workspace --locked ${extra_test_args[@]+"${extra_test_args[@]}"}; then
+      echo "error: the $p tests fail; fix them before pushing" >&2
+      exit 1
+    fi
+  fi
+  if [[ $p == windows && -n $target && ${PREPUSH_WINE_TESTS:-} == 1 ]]; then
+    if ! command -v wine >/dev/null 2>&1; then
+      echo "pre-push: skipped windows tests; install wine to run them" >&2
+      continue
+    fi
+    echo "pre-push: tests for windows under wine" >&2
+    if ! CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine WINEDEBUG=-all \
+      ${run[@]+"${run[@]}"} cargo test --workspace --locked --target "$target"; then
+      echo "error: the windows tests fail; fix them before pushing" >&2
+      exit 1
+    fi
+  fi
 done
+
+if [[ -f deny.toml ]] && command -v cargo-deny >/dev/null 2>&1; then
+  echo "pre-push: cargo deny (bans, licenses, sources)" >&2
+  if ! ${run[@]+"${run[@]}"} cargo deny check bans licenses sources; then
+    echo "error: cargo deny check failed; fix it before pushing" >&2
+    exit 1
+  fi
+fi

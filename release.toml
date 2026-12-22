@@ -1,0 +1,4 @@
+name = "timetable"
+bins = ["timetable", "timetable-board"]
+build_args = ["-p", "timetable", "-p", "timetable-board"]
+notes_file = "docs/releases/{version}.md"
