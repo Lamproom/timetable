@@ -40,7 +40,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # leave no __pycache__ in dot-files
 if "herokit" not in sys.modules:  # dot-files' build.py has it loaded already
-    sys.path.insert(0, os.path.join(os.environ.get("DOT_FILES", os.path.expanduser("~/Sites/dot-files")), "docs/bar"))
+    sys.path[:0] = [p for p in [os.environ.get("HEROKIT") or os.path.expanduser("~/Sites/herokit"), os.path.join(os.environ.get("DOT_FILES", os.path.expanduser("~/Sites/dot-files")), "docs/bar")] if os.path.isdir(p)]
 import herokit as kit  # noqa: E402
 from herokit.ui import Box, Label, Widget, decorate, text_width  # noqa: E402
 
