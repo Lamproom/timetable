@@ -729,7 +729,7 @@ STILL = 3.0  # reduced motion: the drawer open on today
 
 # The README's alt text says the same.
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, whose purple clock names the next meeting, Standup "
+    "A dark desktop under a floating Gantry bar of frosted pills, whose purple clock and day-strip ribbon name the next meeting, Standup "
     "in 28m, then ticks to 27m. A click opens the wide Timetable drawer out of the clock, with Day and Month "
     "tabs: Chicago, EET and GMT side by side, Standup next with Join on workspace 2 and Copy link, the day strip "
     "with every hour ruled, its events, dashed free gaps that say how long they are and a red now line tagged "
@@ -742,6 +742,7 @@ ALT = (
 )
 
 hero = kit.Hero(T, STILL, ALT, changes={
+    "custom/tannoy": [(0.0, "stopped")],
     "custom/timetable": [(NAMES, "next"), (CLICK_FOCUS + LAG, "focus"), (SOON, "soon"), (STARTS, "now"),
                          (RESET, "upcoming")],
 })

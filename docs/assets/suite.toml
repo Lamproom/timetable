@@ -5,12 +5,12 @@
 name = "Timetable"
 repo = "https://github.com/Lamproom/timetable"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/timetable"
 # "Timetable for <purpose>" in the README's list of the suite.
 purpose = "the day"
 # The "In the bar" cell of the suite table.
-lamp = "The clock, with the next meeting beside it"
+lamp = "The clock and day-strip ribbon, with the next meeting beside it"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = [
