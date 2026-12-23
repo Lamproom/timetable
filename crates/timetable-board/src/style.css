@@ -232,3 +232,46 @@
 .rows > box.editable { border-radius: 4px; margin: 0 -4px; padding: 0 4px; }
 .rows > box.editable:hover { background: alpha(@ba_fg, 0.07); }
 .event-title.editable:hover { text-decoration: underline; }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .allday,
+window.drawer.scale-comfort .when { font-size: 13px; }
+window.drawer.scale-comfort .quiet-banner,
+window.drawer.scale-comfort .then,
+window.drawer.scale-comfort .month .month-name,
+window.drawer.scale-comfort .mm .mday .n,
+window.drawer.scale-comfort .mm .dots,
+window.drawer.scale-comfort .rows .kind { font-size: 12.5px; }
+window.drawer.scale-comfort .t-label,
+window.drawer.scale-comfort .daystrip .ev,
+window.drawer.scale-comfort .month .dow { font-size: 11.5px; }
+window.drawer.scale-comfort .zone .big,
+window.drawer.scale-comfort .countdown { font-size: 23px; }
+window.drawer.scale-comfort .event-title { font-size: 17px; }
+window.drawer.scale-comfort .actions.view button,
+window.drawer.scale-comfort .timeline .ev { font-size: 12px; }
+window.drawer.scale-comfort .daystrip .gap label,
+window.drawer.scale-comfort .month .free,
+window.drawer.scale-comfort .rib { font-size: 11px; }
+window.drawer.scale-comfort .month .num { font-size: 14px; }
+
+window.drawer.scale-large .allday,
+window.drawer.scale-large .when { font-size: 14.5px; }
+window.drawer.scale-large .quiet-banner,
+window.drawer.scale-large .then,
+window.drawer.scale-large .month .month-name,
+window.drawer.scale-large .mm .mday .n,
+window.drawer.scale-large .mm .dots,
+window.drawer.scale-large .rows .kind { font-size: 13.5px; }
+window.drawer.scale-large .t-label,
+window.drawer.scale-large .daystrip .ev,
+window.drawer.scale-large .month .dow { font-size: 12.5px; }
+window.drawer.scale-large .zone .big,
+window.drawer.scale-large .countdown { font-size: 25px; }
+window.drawer.scale-large .event-title { font-size: 19px; }
+window.drawer.scale-large .actions.view button,
+window.drawer.scale-large .timeline .ev { font-size: 13px; }
+window.drawer.scale-large .daystrip .gap label,
+window.drawer.scale-large .month .free,
+window.drawer.scale-large .rib { font-size: 12px; }
+window.drawer.scale-large .month .num { font-size: 15px; }

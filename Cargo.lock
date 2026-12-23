@@ -63,8 +63,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.5.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.5.0#90d4a2b89778ac1ec24fe01bb1e32e153bd44a9e"
+version = "0.7.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.7.0#f4dcbc8ac2dc80006021b03ac6bf21bf4552cc73"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -75,6 +75,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "toml",
 ]
 
 [[package]]
@@ -274,7 +275,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -527,7 +528,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1238,7 +1239,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1504,7 +1505,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1548,7 +1549,7 @@ checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
 
 [[package]]
 name = "timetable"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -1563,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "timetable-board"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -1576,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "timetable-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "bar-anchor",
