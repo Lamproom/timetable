@@ -10,6 +10,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills, whose purple clock and day-strip ribbon name the next meeting, Standup in 28m, then ticks to 27m. A click opens the wide Timetable drawer out of the clock, with Day and Month tabs: Chicago, EET and GMT side by side, Standup next with Join on workspace 2 and Copy link, the day strip with every hour ruled, its events, dashed free gaps that say how long they are and a red now line tagged 14:33, the rest of today under it, and a focus block sized to the 25 minutes before Standup. The arrow beside the day steps to tomorrow: an all-day release freeze, an unanswered invite outlined and a maybe striped. The Month tab shows six weeks of days, each a tiny strip with its free time, the release freeze and Thanksgiving as ribbons, today filled and tomorrow outlined; a click on today opens its day again. Starting the focus block turns the clock green, counting down from 25:00, and tints its gap on the strip. With the drawer closed the clock goes amber at Standup in 2m, then red with Standup and Join at 15:00.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/timetable/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 <p align="center">
   <b>The clock in your bar tells you what's next. "Standup in 7m", then a red Join at start time.</b><br>
   One click opens a drawer with three time zones, the day laid out with its free gaps,<br>
