@@ -10,7 +10,7 @@
 //! searched for a meeting link and then dropped.
 
 use crate::links;
-use crate::model::Answer;
+use crate::model::{Answer, Attendee};
 use crate::zones;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use chrono_tz::Tz;
@@ -91,6 +91,10 @@ pub struct RawEvent {
     /// The meeting link and its kind (`zoom`, `meet`, ...).
     pub link: Option<String>,
     pub kind: Option<String>,
+    /// The event organizer, when known and not Google's unknown stand-in.
+    pub organizer: Option<Attendee>,
+    /// Non-resource, non-declined attendees, deduplicated by email and capped.
+    pub attendees: Vec<Attendee>,
 }
 
 /// What the reader found besides the events.
@@ -521,27 +525,51 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
                     .is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
             }
             "SEQUENCE" => e.sequence = p.value.trim().parse().unwrap_or(0),
-            "ORGANIZER" => organizer = Some(address(p.value)),
+            "ORGANIZER" => {
+                let email = address(p.value);
+                organizer = Some(email.clone());
+                if !email.is_empty() && email != UNKNOWN_ORGANIZER {
+                    let cn = p
+                        .param("CN")
+                        .map(one_line)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&email));
+                    e.organizer = Some(Attendee { name: cn, email });
+                }
+            }
             "X-GOOGLE-CONFERENCE" => conference = Some(p.value.trim().to_string()),
             "ATTENDEE" => {
                 owner = owner.or_else(|| named_owner(&feed));
+                let email = address(p.value);
                 let resource = p.param("CUTYPE").is_some_and(|c| {
                     c.eq_ignore_ascii_case("RESOURCE") || c.eq_ignore_ascii_case("ROOM")
                 });
-                if owner.as_deref().is_some_and(|o| address(p.value) == o) {
+                let partstat = p
+                    .param("PARTSTAT")
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_default();
+                let is_owner = owner.as_deref().is_some_and(|o| email == o);
+                if is_owner {
                     e.listed = true;
-                    match p
-                        .param("PARTSTAT")
-                        .map(|s| s.to_ascii_uppercase())
-                        .as_deref()
-                    {
-                        Some("DECLINED") => e.declined = true,
-                        Some("TENTATIVE") => e.answer = Answer::Maybe,
-                        Some("NEEDS-ACTION") => e.answer = Answer::Unanswered,
+                    match partstat.as_str() {
+                        "DECLINED" => e.declined = true,
+                        "TENTATIVE" => e.answer = Answer::Maybe,
+                        "NEEDS-ACTION" => e.answer = Answer::Unanswered,
                         _ => {}
                     }
                 } else if !resource {
                     e.others += 1;
+                }
+                if !resource
+                    && partstat != "DECLINED"
+                    && !email.is_empty()
+                    && e.attendees.len() < MAX_ATTENDEES
+                    && !e.attendees.iter().any(|a| a.email == email)
+                {
+                    let cn = p
+                        .param("CN")
+                        .map(one_line)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&email));
+                    e.attendees.push(Attendee { name: cn, email });
                 }
             }
             _ => {}
@@ -554,6 +582,8 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
 
 /// Google's stand-in for the organizer of an imported event.
 const UNKNOWN_ORGANIZER: &str = "unknownorganizer@calendar.google.com";
+/// Upper bound on retained attendees per event.
+const MAX_ATTENDEES: usize = 32;
 
 /// A Google primary calendar is named after its owner.
 fn named_owner(feed: &Feed) -> Option<String> {
@@ -741,5 +771,52 @@ mod tests {
             parse("BEGIN:VCALENDAR\nX-WR-CALNAME:Team\nEND:VCALENDAR\n", None).owner,
             None
         );
+    }
+
+    #[test]
+    fn retains_organizer_and_attendees_cleanly() {
+        let mut lines = vec![
+            "BEGIN:VCALENDAR".to_string(),
+            "X-WR-CALNAME:owner@example.com".to_string(),
+            "BEGIN:VEVENT".to_string(),
+            "UID:att1".to_string(),
+            "SUMMARY:Sync".to_string(),
+            "ORGANIZER;CN=\"Boss Name\":mailto:boss@example.com".to_string(),
+            "ATTENDEE;CN=Owner;PARTSTAT=ACCEPTED:mailto:owner@example.com".to_string(),
+            "ATTENDEE;CN=Alice Dev;PARTSTAT=ACCEPTED:mailto:alice@example.com".to_string(),
+            "ATTENDEE;CN=Alice Dup;PARTSTAT=ACCEPTED:mailto:ALICE@example.com".to_string(),
+            "ATTENDEE;CN=Declined;PARTSTAT=DECLINED:mailto:no@example.com".to_string(),
+            "ATTENDEE;CN=Room 1;CUTYPE=ROOM:mailto:room1@example.com".to_string(),
+            "ATTENDEE;CN=Projector;CUTYPE=RESOURCE:mailto:proj@example.com".to_string(),
+            "ATTENDEE;CN=bob@example.com:mailto:bob@example.com".to_string(),
+        ];
+        for i in 0..40 {
+            lines.push(format!("ATTENDEE;CN=Guest {i}:mailto:guest{i}@example.com"));
+        }
+        lines.push("END:VEVENT".to_string());
+        lines.push("BEGIN:VEVENT".to_string());
+        lines.push("UID:att2".to_string());
+        lines.push("ORGANIZER:mailto:unknownorganizer@calendar.google.com".to_string());
+        lines.push("END:VEVENT".to_string());
+        lines.push("END:VCALENDAR".to_string());
+        let f = parse(&lines.join("\n"), None);
+        let e = &f.events[0];
+        assert_eq!(
+            e.organizer,
+            Some(Attendee {
+                name: Some("Boss Name".into()),
+                email: "boss@example.com".into()
+            })
+        );
+        assert_eq!(e.attendees.len(), MAX_ATTENDEES);
+        assert_eq!(e.attendees[0].name.as_deref(), Some("Owner"));
+        assert_eq!(e.attendees[1].email, "alice@example.com");
+        assert_eq!(e.attendees[1].name.as_deref(), Some("Alice Dev"));
+        assert_eq!(e.attendees[2].email, "bob@example.com");
+        assert_eq!(e.attendees[2].name, None);
+        assert!(!e.attendees.iter().any(|a| a.email == "no@example.com"
+            || a.email == "room1@example.com"
+            || a.email == "proj@example.com"));
+        assert_eq!(f.events[1].organizer, None);
     }
 }

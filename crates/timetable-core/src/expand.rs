@@ -391,6 +391,15 @@ fn occurrence(
     // An invitation not accepted came from someone, guests shown or not.
     let invited = answer != Answer::Yes;
     let own = away || e.transparent || (others == 0 && link.is_none() && !invited);
+    let organizer = e
+        .organizer
+        .clone()
+        .or_else(|| fallback.and_then(|m| m.organizer.clone()));
+    let attendees = if !e.attendees.is_empty() {
+        e.attendees.clone()
+    } else {
+        fallback.map(|m| m.attendees.clone()).unwrap_or_default()
+    };
     Event {
         uid: if e.uid.is_empty() {
             format!("{}-{}", e.summary, start)
@@ -409,6 +418,8 @@ fn occurrence(
         answer,
         recur: recur.map(|r| r.0),
         recur_day: recur.is_some_and(|r| r.1),
+        organizer,
+        attendees,
     }
 }
 
@@ -1196,5 +1207,39 @@ END:VEVENT";
         assert!(e.own);
         assert_eq!(e.uid, "away-0:abc123");
         assert_eq!(crate::links::google_id(&e.uid), None);
+    }
+
+    #[test]
+    fn moved_occurrence_inherits_organizer_and_attendees_and_round_trips_json() {
+        let body = "\
+BEGIN:VEVENT
+UID:series-1@example.com
+SUMMARY:Weekly Sync
+ORGANIZER;CN=Lead:mailto:lead@example.com
+ATTENDEE;CN=Alice:mailto:alice@example.com
+ATTENDEE;CN=Bob:mailto:bob@example.com
+DTSTART:20261110T150000Z
+DTEND:20261110T153000Z
+RRULE:FREQ=WEEKLY;COUNT=2
+END:VEVENT
+BEGIN:VEVENT
+UID:series-1@example.com
+RECURRENCE-ID:20261117T150000Z
+DTSTART:20261117T160000Z
+DTEND:20261117T163000Z
+END:VEVENT";
+        let f = parse(&cal(body), Some("alice@example.com"));
+        let x = expand(&f, Chicago, at("2026-11-09 00:00"), at("2026-11-20 00:00"));
+        assert_eq!(x.events.len(), 2);
+        for ev in &x.events {
+            assert_eq!(
+                ev.organizer.as_ref().and_then(|a| a.name.as_deref()),
+                Some("Lead")
+            );
+            assert_eq!(ev.attendees.len(), 2);
+            let json = serde_json::to_string(ev).unwrap();
+            let back: Event = serde_json::from_str(&json).unwrap();
+            assert_eq!(&back, ev);
+        }
     }
 }

@@ -53,7 +53,7 @@ impl State {
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuietReason {
     Manual { until: Option<i64> },
-    Away(Event),
+    Away(Box<Event>),
 }
 
 /// The active away event at `now`, preferring the latest end (then all-day).
@@ -69,7 +69,9 @@ pub fn quiet_now(events: &[Event], now: i64, quiet: Quiet) -> Option<QuietReason
     match quiet.active(now) {
         Quiet::On { until } => Some(QuietReason::Manual { until }),
         Quiet::Override { .. } => None,
-        Quiet::Auto => active_away(events, now).cloned().map(QuietReason::Away),
+        Quiet::Auto => active_away(events, now)
+            .cloned()
+            .map(|e| QuietReason::Away(Box::new(e))),
     }
 }
 
@@ -184,7 +186,7 @@ pub fn status(
         return Status {
             state: State::Quiet,
             event: match reason {
-                QuietReason::Away(e) => Some(e),
+                QuietReason::Away(e) => Some(*e),
                 QuietReason::Manual { .. } => None,
             },
             free_until: None,

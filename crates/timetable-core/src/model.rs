@@ -2,6 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A meeting organizer or attendee kept on an event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Attendee {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub email: String,
+}
+
 /// One occurrence of an event, placed in time. Times are Unix seconds; an
 /// all-day event runs from local midnight to local midnight.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -39,6 +48,12 @@ pub struct Event {
     /// That start was a date, not a time: how Google names it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recur_day: bool,
+    /// The meeting organizer, when named and not Google's unknown placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<Attendee>,
+    /// Non-resource attendees who have not declined (capped to 32).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attendees: Vec<Attendee>,
 }
 
 /// Your reply to an invitation.
