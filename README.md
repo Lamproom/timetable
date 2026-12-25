@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/timetable/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/timetable?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.6)-ebcb8b" alt="Early, version 0.6">
+  <img src="https://img.shields.io/badge/status-early%20(0.7)-ebcb8b" alt="Early, version 0.7">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -136,7 +136,7 @@ paru -Sy --pkgbuilds && paru -S lamproom-timetable-bin
 timetable doctor
 ```
 
-Timetable is at 0.6. It runs on Linux with Wayland, and Hyprland gets the
+Timetable is at 0.7. It runs on Linux with Wayland, and Hyprland gets the
 exact-icon anchoring and the workspace switch. Elsewhere,
 grab a tarball from the [releases](https://github.com/Lamproom/timetable/releases)
 (it needs glibc 2.39 or newer, GTK 4.12 or newer and gtk4-layer-shell) or

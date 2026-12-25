@@ -188,6 +188,10 @@ back to `calendar.future_days` ahead, local midnights):
   instance without a guest list keeps the series'), no organizer besides
   the owner (feeds that hide guests still name one), no meeting link and no
   invitation left unaccepted. The daemon adds titles containing a `calendar.own_time` entry (any case).
+- **Participants:** each `Event` retains `organizer` (when known and not
+  Google's unknown placeholder) and up to 32 deduplicated, non-resource,
+  non-declined `attendees` (`name` from `CN` when distinct from `email`).
+  Moved instances inherit both from their series master when omitted.
 - **Away:** events you own (no external organizer, inheriting the series'
   organizer on moved instances) whose title contains a `calendar.away`
   entry (any case). Away events also count as own time. While an away
