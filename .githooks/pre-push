@@ -8,9 +8,17 @@
 # Since there is no GitHub Actions CI, this hook is the gate before every push:
 #   - On v* tag pushes, checks Cargo.toml (and any release.toml extra_version_checks).
 #   - Skips build/test checks when a push changes only docs/artwork/metadata.
-#   - Runs rustfmt, clippy for every claimed platform, host cargo test,
-#     optional Windows tests under wine (PREPUSH_WINE_TESTS=1), and cargo deny
-#     (bans, licenses, sources) when deny.toml and cargo-deny are present.
+#   - Runs rustfmt here, then the checks: clippy for every claimed platform,
+#     host cargo test, optional Windows tests under wine (PREPUSH_WINE_TESTS=1),
+#     and cargo deny (bans, licenses, sources) when deny.toml and cargo-deny
+#     are present.
+#
+# The checks are one heavy job, `pre-push --checks`, handed to lowprio: with
+# Switchyard running it is a `yard exec`, so a repo whose .yard.toml has a
+# [remote] table runs it on a place (hoarfrost) in docker/yard.Dockerfile, and
+# here only when the places are full or down. Inside a Switchyard task's own
+# step (YARD_TASK set) lowprio runs it here directly; without lowprio it runs
+# in place. `--checks` reads no git, so it runs in a synced tree too.
 #
 # Turned on per clone with `git config core.hooksPath .githooks`.
 # Per-repo overrides go in .githooks/env (sourced below):
@@ -19,7 +27,12 @@
 #   PREPUSH_SKIP_TESTS=1        skip host cargo test
 #   PREPUSH_TEST_ARGS="..."     extra args passed to host cargo test
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
+checks_only=0
+if [[ ${1:-} == --checks ]]; then
+  checks_only=1
+else
+  cd "$(git rev-parse --show-toplevel)"
+fi
 if [[ -f .githooks/env ]]; then
   set -a
   # shellcheck disable=SC1091
@@ -31,7 +44,7 @@ zero=0000000000000000000000000000000000000000
 need_checks=1
 
 # When git invokes pre-push, stdin carries: <local_ref> <local_sha> <remote_ref> <remote_sha>
-if [[ ! -t 0 ]]; then
+if (( checks_only == 0 )) && [[ ! -t 0 ]]; then
   mapfile -t refs
   if (( ${#refs[@]} > 0 )); then
     code_changed=0
@@ -86,10 +99,17 @@ fi
 
 (( need_checks == 1 )) || exit 0
 
-echo "pre-push: rustfmt" >&2
-if ! cargo fmt --all --check; then
-  echo "error: code is not formatted; run cargo fmt --all and commit" >&2
-  exit 1
+if (( checks_only == 0 )); then
+  echo "pre-push: rustfmt" >&2
+  if ! cargo fmt --all --check; then
+    echo "error: code is not formatted; run cargo fmt --all and commit" >&2
+    exit 1
+  fi
+  # Stdin from /dev/null: a pipe would make lowprio run it here directly.
+  if command -v lowprio >/dev/null 2>&1; then
+    exec lowprio .githooks/pre-push --checks </dev/null
+  fi
+  exec .githooks/pre-push --checks </dev/null
 fi
 
 suite=docs/assets/suite.toml
@@ -107,11 +127,6 @@ case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) host=windows ;;
   *) host= ;;
 esac
-
-run=()
-if command -v lowprio >/dev/null 2>&1; then
-  run=(env LOWPRIO_HERE=1 lowprio)
-fi
 
 for p in $platforms; do
   case $p in
@@ -131,7 +146,7 @@ for p in $platforms; do
     continue
   fi
   echo "pre-push: clippy for $p (${target:-host})" >&2
-  if ! ${run[@]+"${run[@]}"} cargo clippy --workspace --all-targets --locked ${target:+--target "$target"} -- -D warnings; then
+  if ! cargo clippy --workspace --all-targets --locked ${target:+--target "$target"} -- -D warnings; then
     echo "error: the $p build is broken; fix it before pushing" >&2
     exit 1
   fi
@@ -139,7 +154,7 @@ for p in $platforms; do
     extra_test_args=()
     [[ -z ${PREPUSH_TEST_ARGS:-} ]] || read -r -a extra_test_args <<<"$PREPUSH_TEST_ARGS"
     echo "pre-push: tests for $p (host)" >&2
-    if ! ${run[@]+"${run[@]}"} cargo test --workspace --locked ${extra_test_args[@]+"${extra_test_args[@]}"}; then
+    if ! cargo test --workspace --locked ${extra_test_args[@]+"${extra_test_args[@]}"}; then
       echo "error: the $p tests fail; fix them before pushing" >&2
       exit 1
     fi
@@ -151,7 +166,7 @@ for p in $platforms; do
     fi
     echo "pre-push: tests for windows under wine" >&2
     if ! CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine WINEDEBUG=-all \
-      ${run[@]+"${run[@]}"} cargo test --workspace --locked --target "$target"; then
+      cargo test --workspace --locked --target "$target"; then
       echo "error: the windows tests fail; fix them before pushing" >&2
       exit 1
     fi
@@ -160,7 +175,7 @@ done
 
 if [[ -f deny.toml ]] && command -v cargo-deny >/dev/null 2>&1; then
   echo "pre-push: cargo deny (bans, licenses, sources)" >&2
-  if ! ${run[@]+"${run[@]}"} cargo deny check bans licenses sources; then
+  if ! cargo deny check bans licenses sources; then
     echo "error: cargo deny check failed; fix it before pushing" >&2
     exit 1
   fi
