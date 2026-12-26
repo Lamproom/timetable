@@ -1,0 +1,11 @@
+# Switchyard (Lamproom/switchyard): `yard exec` and `lowprio` from this repo,
+# the pre-push checks and release.sh's builds among them, run in Docker on
+# hoarfrost (docker/yard.Dockerfile, a copy of bar-anchor's
+# tools/yard.Dockerfile), here only when it is full or down. Cargo's target
+# and crates stay warm on the place; release builds bring their artifacts
+# back through .yard-out.
+[remote]
+image = "docker/yard.Dockerfile"
+caches = ["target", ".yard-cargo"]
+outputs = [".yard-out"]
+places = ["hoarfrost", "here"]
