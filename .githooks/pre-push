@@ -105,6 +105,10 @@ if (( checks_only == 0 )); then
     echo "error: code is not formatted; run cargo fmt --all and commit" >&2
     exit 1
   fi
+  # Git hands a hook pushed from a linked worktree GIT_DIR and friends; a
+  # test that makes its own repository would inherit them when the checks
+  # run here.
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
   # Stdin from /dev/null: a pipe would make lowprio run it here directly.
   if command -v lowprio >/dev/null 2>&1; then
     exec lowprio .githooks/pre-push --checks </dev/null
