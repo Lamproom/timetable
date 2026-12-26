@@ -83,6 +83,24 @@ RUN set -eux; \
     chmod -R a+rX /usr/local/rustup /usr/local/cargo; \
     rustc --version; cargo clippy --version; cargo deny --version; cargo xwin --version
 
+# Ubuntu's wine64 package has no `wine` command, which the pre-push's
+# Windows tests (PREPUSH_WINE_TESTS=1) look for and run under.
+RUN ln -s /usr/bin/wine64 /usr/local/bin/wine
+
+# Jobs run as the place's uid (3000 on hoarfrost), which the image's
+# /etc/passwd lacks, and dbus-daemon (telegraph's tests start one) refuses a
+# process whose uid has no entry. The entrypoint adds one for whoever runs,
+# with group 0 allowed to write /etc/passwd for that.
+RUN set -eux; \
+    chmod g+w /etc/passwd; \
+    printf '%s\n' '#!/bin/sh' \
+      'if ! getent passwd "$(id -u)" >/dev/null 2>&1 && [ -w /etc/passwd ]; then' \
+      '  echo "yard:x:$(id -u):$(id -g)::${HOME:-/tmp}:/bin/sh" >>/etc/passwd' \
+      'fi' \
+      'exec "$@"' >/usr/local/bin/yard-entry; \
+    chmod 755 /usr/local/bin/yard-entry
+ENTRYPOINT ["/usr/local/bin/yard-entry"]
+
 # Marks the glibc floor: release builds made in this image need no Docker of
 # their own.
 ENV LAMPROOM_BUILDER=ubuntu-24.04
