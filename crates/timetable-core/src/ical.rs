@@ -14,7 +14,7 @@ use crate::model::{Answer, Attendee};
 use crate::zones;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use chrono_tz::Tz;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A date or time as the feed wrote it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,31 +118,64 @@ pub struct Feed {
 /// A feed's bytes as text: a byte order mark dropped, folded lines joined
 /// (before decoding, since a fold may split a character), and bytes that
 /// are not UTF-8 replaced, so one bad byte costs one letter and not the
-/// calendar. An error says why the bytes are not a whole calendar; nothing
-/// from them is in it.
-pub fn decode(bytes: &[u8]) -> Result<String, String> {
-    let b = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+/// calendar. Consumes `bytes` in place so valid UTF-8 avoids copying. An
+/// error says why the bytes are not a whole calendar; nothing from them is
+/// in it.
+pub fn decode(mut bytes: Vec<u8>) -> Result<String, String> {
+    let start = if bytes.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
     // Old Macs: CR alone ends a line.
-    let cr_only = !b.contains(&b'\n');
+    let cr_only = !bytes[start..].contains(&b'\n');
+    let mut r = start;
+    let mut w = 0;
+    while r < bytes.len() {
+        match bytes[r] {
+            b'\r' if bytes.get(r + 1) == Some(&b'\n') => {
+                r += 1;
+                continue;
+            }
+            b'\r' | b'\n' if bytes[r] == b'\n' || cr_only => {
+                if matches!(bytes.get(r + 1), Some(b' ' | b'\t')) && w > 0 {
+                    r += 2;
+                    continue;
+                }
+                bytes[w] = b'\n';
+                w += 1;
+            }
+            c => {
+                if w != r {
+                    bytes[w] = c;
+                }
+                w += 1;
+            }
+        }
+        r += 1;
+    }
+    bytes.truncate(w);
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    complete(&text)?;
+    Ok(text)
+}
+
+/// Whether `text` has any carriage returns or folded continuation lines.
+fn needs_unfold(text: &str) -> bool {
+    let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'\r' if b.get(i + 1) == Some(&b'\n') => {}
-            b'\r' | b'\n' if b[i] == b'\n' || cr_only => {
-                if matches!(b.get(i + 1), Some(b' ' | b'\t')) && !out.is_empty() {
-                    i += 1;
-                } else {
-                    out.push(b'\n');
-                }
-            }
-            c => out.push(c),
+            b'\r' => return true,
+            b'\n' if matches!(b.get(i + 1), Some(b' ' | b'\t')) => return true,
+            _ => {}
         }
         i += 1;
     }
-    let text = String::from_utf8_lossy(&out).into_owned();
-    complete(&text)?;
-    Ok(text)
+    false
 }
 
 /// Whether a text is a whole calendar: it opens with `BEGIN:VCALENDAR` and
@@ -219,8 +252,8 @@ impl<'a> Prop<'a> {
 pub fn prop(line: &str) -> Option<Prop<'_>> {
     let bytes = line.as_bytes();
     let mut in_q = false;
+    let mut first_semi = None;
     let mut colon = None;
-    let mut semis = vec![];
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'"' => in_q = !in_q,
@@ -228,24 +261,45 @@ pub fn prop(line: &str) -> Option<Prop<'_>> {
                 colon = Some(i);
                 break;
             }
-            b';' if !in_q => semis.push(i),
+            b';' if !in_q && first_semi.is_none() => first_semi = Some(i),
             _ => {}
         }
     }
     let colon = colon?;
-    let name_end = semis.first().copied().unwrap_or(colon);
+    let Some(name_end) = first_semi else {
+        let name = &line[..colon];
+        if name.is_empty() {
+            return None;
+        }
+        return Some(Prop {
+            name,
+            params: Vec::new(),
+            value: &line[colon + 1..],
+        });
+    };
     let name = &line[..name_end];
     if name.is_empty() {
         return None;
     }
-    let mut params = vec![];
-    let mut bounds = semis.clone();
-    bounds.push(colon);
-    for w in bounds.windows(2) {
-        let p = &line[w[0] + 1..w[1]];
-        if let Some((k, v)) = p.split_once('=') {
-            params.push((k, v.trim_matches('"')));
+    let mut params = Vec::new();
+    let param_start = name_end + 1;
+    let mut start = param_start;
+    let mut in_q = false;
+    for (i, &b) in bytes[param_start..colon].iter().enumerate() {
+        let idx = param_start + i;
+        match b {
+            b'"' => in_q = !in_q,
+            b';' if !in_q => {
+                if let Some((k, v)) = line[start..idx].split_once('=') {
+                    params.push((k, v.trim_matches('"')));
+                }
+                start = idx + 1;
+            }
+            _ => {}
         }
+    }
+    if let Some((k, v)) = line[start..colon].split_once('=') {
+        params.push((k, v.trim_matches('"')));
     }
     Some(Prop {
         name,
@@ -423,7 +477,70 @@ pub fn address(value: &str) -> String {
 /// `ATTENDEE` entry with `PARTSTAT=DECLINED` marks the event declined.
 /// Without one, `X-WR-CALNAME` is used when it looks like an address.
 pub fn parse(text: &str, owner: Option<&str>) -> Feed {
-    let text = unfold(text);
+    if needs_unfold(text) {
+        let unfolded = unfold(text);
+        parse_unfolded(&unfolded, owner)
+    } else {
+        parse_unfolded(text, owner)
+    }
+}
+
+/// Reads an already-unfolded feed (such as the output of [`decode`]).
+pub fn parse_unfolded(text: &str, owner: Option<&str>) -> Feed {
+    parse_unfolded_opts(text, owner, false)
+}
+
+/// Reads an already-unfolded away feed, skipping `LOCATION`, `DESCRIPTION`,
+/// `ORGANIZER`, `ATTENDEE` and meeting-link parsing, and keeping only series
+/// whose master or override matches one of `titles`.
+pub fn parse_unfolded_away(text: &str, titles: &[String]) -> Feed {
+    let pats = lower_patterns(titles);
+    if pats.is_empty() {
+        return Feed::default();
+    }
+    let mut feed = parse_unfolded_opts(text, None, true);
+    retain_matching_series(&mut feed, &pats);
+    feed
+}
+
+fn lower_patterns(titles: &[String]) -> Vec<String> {
+    titles
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn matches_any(summary: &str, pats: &[String]) -> bool {
+    let lower = summary.to_lowercase();
+    pats.iter().any(|p| lower.contains(p.as_str()))
+}
+
+/// Keeps every event whose series (master or any override sharing its UID)
+/// has a summary matching one of `pats`.
+fn retain_matching_series(feed: &mut Feed, pats: &[String]) {
+    let matched: HashSet<String> = feed
+        .events
+        .iter()
+        .filter(|e| !e.uid.is_empty() && matches_any(&e.summary, pats))
+        .map(|e| e.uid.clone())
+        .collect();
+    feed.events.retain(|e| {
+        if e.uid.is_empty() {
+            matches_any(&e.summary, pats)
+        } else {
+            matched.contains(&e.uid)
+        }
+    });
+    feed.events.shrink_to_fit();
+}
+
+fn is_date_prop(p: &Prop<'_>) -> bool {
+    p.param("VALUE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+}
+
+fn parse_unfolded_opts(text: &str, owner: Option<&str>, minimal: bool) -> Feed {
     let mut feed = Feed::default();
     let mut owner = owner
         .map(|o| o.trim().to_ascii_lowercase())
@@ -434,7 +551,7 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
     let mut description = String::new();
     let mut conference: Option<String> = None;
     let mut organizer: Option<String> = None;
-    let mut zones = Zones::of(&text);
+    let mut zones = Zones::of(text);
 
     for line in text.split('\n') {
         if line.is_empty() {
@@ -457,23 +574,25 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
             let comp = stack.pop().unwrap_or_default();
             if comp.eq_ignore_ascii_case("VEVENT") && stack.len() == 1 {
                 if let Some(mut e) = ev.take() {
-                    owner = owner.or_else(|| named_owner(&feed));
-                    let external = owner.is_some()
-                        && organizer
-                            .as_ref()
-                            .is_some_and(|o| owner.as_ref() != Some(o) && o != UNKNOWN_ORGANIZER);
-                    e.external = external;
-                    if e.others == 0 && external {
-                        e.others = 1;
+                    if !minimal {
+                        owner = owner.or_else(|| named_owner(&feed));
+                        let external = owner.is_some()
+                            && organizer.as_ref().is_some_and(|o| {
+                                owner.as_ref() != Some(o) && o != UNKNOWN_ORGANIZER
+                            });
+                        e.external = external;
+                        if e.others == 0 && external {
+                            e.others = 1;
+                        }
+                        if let Some((link, kind)) =
+                            links::find(conference.as_deref(), &e.location, &description)
+                        {
+                            e.link = Some(link);
+                            e.kind = Some(kind.to_string());
+                        }
                     }
                     if e.dtstart.is_none() {
                         feed.undated += 1;
-                    }
-                    if let Some((link, kind)) =
-                        links::find(conference.as_deref(), &e.location, &description)
-                    {
-                        e.link = Some(link);
-                        e.kind = Some(kind.to_string());
                     }
                     feed.events.push(e);
                 }
@@ -494,22 +613,13 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
             continue;
         }
         let Some(e) = ev.as_mut() else { continue };
-        let upper = name.to_ascii_uppercase();
-        let is_date = p
-            .param("VALUE")
-            .is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
-        match upper.as_str() {
-            "UID" => e.uid = p.value.trim().to_string(),
-            "SUMMARY" => e.summary = one_line(p.value),
-            "LOCATION" => e.location = one_line(p.value),
-            "DESCRIPTION" => description = unescape(p.value),
-            "STATUS" => e.status = p.value.trim().to_ascii_uppercase(),
-            "TRANSP" => e.transparent = p.value.trim().eq_ignore_ascii_case("TRANSPARENT"),
-            "DTSTART" => e.dtstart = when(p.value, p.param("TZID"), is_date, &mut zones),
-            "DTEND" => e.dtend = when(p.value, p.param("TZID"), is_date, &mut zones),
-            "DURATION" => e.duration = duration(p.value),
-            "RRULE" => e.rrule = Some(p.value.trim().to_string()),
-            "RDATE" => {
+        match name.len() {
+            3 if name.eq_ignore_ascii_case("UID") => e.uid = p.value.trim().to_string(),
+            5 if name.eq_ignore_ascii_case("DTEND") => {
+                e.dtend = when(p.value, p.param("TZID"), is_date_prop(&p), &mut zones);
+            }
+            5 if name.eq_ignore_ascii_case("RRULE") => e.rrule = Some(p.value.trim().to_string()),
+            5 if name.eq_ignore_ascii_case("RDATE") => {
                 e.rdates.extend(whens(&p, &mut zones));
                 e.periods.extend(
                     p.value
@@ -517,50 +627,47 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
                         .filter_map(|v| period(v, p.param("TZID"), &mut zones)),
                 );
             }
-            "EXDATE" => e.exdates.extend(whens(&p, &mut zones)),
-            "RECURRENCE-ID" => {
-                e.recurrence_id = when(p.value, p.param("TZID"), is_date, &mut zones);
-                e.this_and_future = p
-                    .param("RANGE")
-                    .is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
+            6 if name.eq_ignore_ascii_case("EXDATE") => e.exdates.extend(whens(&p, &mut zones)),
+            6 if name.eq_ignore_ascii_case("STATUS") => {
+                e.status = p.value.trim().to_ascii_uppercase();
             }
-            "SEQUENCE" => e.sequence = p.value.trim().parse().unwrap_or(0),
-            "ORGANIZER" => {
-                let email = address(p.value);
-                organizer = Some(email.clone());
-                if !email.is_empty() && email != UNKNOWN_ORGANIZER {
-                    let cn = p
-                        .param("CN")
-                        .map(one_line)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&email));
-                    e.organizer = Some(Attendee { name: cn, email });
-                }
+            6 if name.eq_ignore_ascii_case("TRANSP") => {
+                e.transparent = p.value.trim().eq_ignore_ascii_case("TRANSPARENT");
             }
-            "X-GOOGLE-CONFERENCE" => conference = Some(p.value.trim().to_string()),
-            "ATTENDEE" => {
+            7 if name.eq_ignore_ascii_case("SUMMARY") => e.summary = one_line(p.value),
+            7 if name.eq_ignore_ascii_case("DTSTART") => {
+                e.dtstart = when(p.value, p.param("TZID"), is_date_prop(&p), &mut zones);
+            }
+            8 if name.eq_ignore_ascii_case("DURATION") => e.duration = duration(p.value),
+            8 if name.eq_ignore_ascii_case("SEQUENCE") => {
+                e.sequence = p.value.trim().parse().unwrap_or(0);
+            }
+            8 if !minimal && name.eq_ignore_ascii_case("LOCATION") => {
+                e.location = one_line(p.value);
+            }
+            8 if !minimal && name.eq_ignore_ascii_case("ATTENDEE") => {
                 owner = owner.or_else(|| named_owner(&feed));
                 let email = address(p.value);
                 let resource = p.param("CUTYPE").is_some_and(|c| {
                     c.eq_ignore_ascii_case("RESOURCE") || c.eq_ignore_ascii_case("ROOM")
                 });
-                let partstat = p
-                    .param("PARTSTAT")
-                    .map(|s| s.to_ascii_uppercase())
-                    .unwrap_or_default();
+                let partstat = p.param("PARTSTAT").unwrap_or_default();
+                let is_declined = partstat.eq_ignore_ascii_case("DECLINED");
                 let is_owner = owner.as_deref().is_some_and(|o| email == o);
                 if is_owner {
                     e.listed = true;
-                    match partstat.as_str() {
-                        "DECLINED" => e.declined = true,
-                        "TENTATIVE" => e.answer = Answer::Maybe,
-                        "NEEDS-ACTION" => e.answer = Answer::Unanswered,
-                        _ => {}
+                    if is_declined {
+                        e.declined = true;
+                    } else if partstat.eq_ignore_ascii_case("TENTATIVE") {
+                        e.answer = Answer::Maybe;
+                    } else if partstat.eq_ignore_ascii_case("NEEDS-ACTION") {
+                        e.answer = Answer::Unanswered;
                     }
                 } else if !resource {
                     e.others += 1;
                 }
                 if !resource
-                    && partstat != "DECLINED"
+                    && !is_declined
                     && !email.is_empty()
                     && e.attendees.len() < MAX_ATTENDEES
                     && !e.attendees.iter().any(|a| a.email == email)
@@ -571,6 +678,29 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
                         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&email));
                     e.attendees.push(Attendee { name: cn, email });
                 }
+            }
+            9 if !minimal && name.eq_ignore_ascii_case("ORGANIZER") => {
+                let email = address(p.value);
+                organizer = Some(email.clone());
+                if !email.is_empty() && email != UNKNOWN_ORGANIZER {
+                    let cn = p
+                        .param("CN")
+                        .map(one_line)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&email));
+                    e.organizer = Some(Attendee { name: cn, email });
+                }
+            }
+            11 if !minimal && name.eq_ignore_ascii_case("DESCRIPTION") => {
+                description = unescape(p.value);
+            }
+            13 if name.eq_ignore_ascii_case("RECURRENCE-ID") => {
+                e.recurrence_id = when(p.value, p.param("TZID"), is_date_prop(&p), &mut zones);
+                e.this_and_future = p
+                    .param("RANGE")
+                    .is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
+            }
+            19 if !minimal && name.eq_ignore_ascii_case("X-GOOGLE-CONFERENCE") => {
+                conference = Some(p.value.trim().to_string());
             }
             _ => {}
         }
@@ -666,9 +796,12 @@ mod tests {
     #[test]
     fn only_a_whole_calendar_is_read() {
         let ok = b"\xef\xbb\xbfBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
-        assert_eq!(decode(ok).unwrap(), "BEGIN:VCALENDAR\nEND:VCALENDAR\n");
-        assert!(decode(b"").unwrap_err().contains("empty"));
-        assert!(decode(b"<html>Sign in</html>")
+        assert_eq!(
+            decode(ok.to_vec()).unwrap(),
+            "BEGIN:VCALENDAR\nEND:VCALENDAR\n"
+        );
+        assert!(decode(b"".to_vec()).unwrap_err().contains("empty"));
+        assert!(decode(b"<html>Sign in</html>".to_vec())
             .unwrap_err()
             .contains("not a calendar"));
         for cut in [
@@ -676,10 +809,12 @@ mod tests {
             "BEGIN:VCALENDAR\n",
             "BEGIN:VCALENDAR\nEND:VCALENDAR\nBEGIN:VCALENDAR\n",
         ] {
-            assert!(decode(cut.as_bytes()).unwrap_err().contains("cut short"));
+            assert!(decode(cut.as_bytes().to_vec())
+                .unwrap_err()
+                .contains("cut short"));
         }
         // Old line ends.
-        let t = decode(b"BEGIN:VCALENDAR\rX-A:1\r 2\rEND:VCALENDAR\r").unwrap();
+        let t = decode(b"BEGIN:VCALENDAR\rX-A:1\r 2\rEND:VCALENDAR\r".to_vec()).unwrap();
         assert!(t.contains("X-A:12\n"));
     }
 
@@ -688,7 +823,7 @@ mod tests {
         let mut b = b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Caf".to_vec();
         b.push(0xe9);
         b.extend(b"\nDTSTART:20261110T150000Z\nEND:VEVENT\nEND:VCALENDAR\n");
-        let f = parse(&decode(&b).unwrap(), None);
+        let f = parse_unfolded(&decode(b).unwrap(), None);
         assert_eq!(f.events[0].summary, "Caf\u{fffd}");
         // A fold in the middle of a character.
         let t = "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Caf\u{e9}\r\nEND:VCALENDAR\r\n";
@@ -696,8 +831,85 @@ mod tests {
         let mut b = t.as_bytes()[..i].to_vec();
         b.extend(b"\r\n ");
         b.extend(&t.as_bytes()[i..]);
-        let f = parse(&decode(&b).unwrap(), None);
+        let f = parse_unfolded(&decode(b).unwrap(), None);
         assert_eq!(f.calname.as_deref(), Some("Caf\u{e9}"));
+    }
+
+    #[test]
+    fn decode_reuses_valid_utf8_buffer_and_parse_unfolded_matches() {
+        let raw = b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nSUMMARY:Clean\nDTSTART:20261110T150000Z\nEND:VEVENT\nEND:VCALENDAR\n".to_vec();
+        let ptr = raw.as_ptr();
+        let decoded = decode(raw).unwrap();
+        assert_eq!(decoded.as_ptr(), ptr);
+        assert!(!needs_unfold(&decoded));
+        assert_eq!(parse_unfolded(&decoded, None), parse(&decoded, None));
+        assert!(needs_unfold("A:1\r\nB:2"));
+        assert!(needs_unfold("A:1\n 2"));
+        assert!(needs_unfold("A:1\n\t2"));
+    }
+
+    #[test]
+    fn prop_fast_path_and_away_series_filter() {
+        let plain = prop("SUMMARY:Weekly sync").unwrap();
+        assert_eq!(plain.name, "SUMMARY");
+        assert!(plain.params.is_empty());
+        assert_eq!(plain.value, "Weekly sync");
+        let multi = prop(r#"ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;CN="Doe, Jane: PM";PARTSTAT=ACCEPTED:mailto:jane@example.com"#).unwrap();
+        assert_eq!(multi.params.len(), 4);
+        assert_eq!(multi.param("PARTSTAT"), Some("ACCEPTED"));
+        assert_eq!(multi.param("CN"), Some("Doe, Jane: PM"));
+        assert!(prop(":missing-name").is_none());
+
+        let cal = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:keep-master
+SUMMARY:Nate PTO
+LOCATION:Zoom
+DESCRIPTION:https://zoom.us/j/123
+ORGANIZER;CN=HR:mailto:hr@example.com
+ATTENDEE;CN=Alice:mailto:alice@example.com
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+RRULE:FREQ=DAILY;COUNT=2
+END:VEVENT
+BEGIN:VEVENT
+UID:keep-master
+RECURRENCE-ID;VALUE=DATE:20261222
+DTSTART;VALUE=DATE:20261222
+STATUS:CANCELLED
+END:VEVENT
+BEGIN:VEVENT
+UID:keep-override
+SUMMARY:Team Calendar
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+RRULE:FREQ=WEEKLY
+END:VEVENT
+BEGIN:VEVENT
+UID:keep-override
+RECURRENCE-ID;VALUE=DATE:20261228
+SUMMARY:Nate PTO
+DTSTART;VALUE=DATE:20261228
+END:VEVENT
+BEGIN:VEVENT
+UID:drop-me
+SUMMARY:Alex PTO
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+END:VEVENT
+END:VCALENDAR
+";
+        let f = parse_unfolded_away(cal, &["nate pto".into()]);
+        assert_eq!(f.events.len(), 4);
+        assert!(f
+            .events
+            .iter()
+            .all(|e| e.uid == "keep-master" || e.uid == "keep-override"));
+        assert!(f
+            .events
+            .iter()
+            .all(|e| e.attendees.is_empty() && e.organizer.is_none() && e.link.is_none()));
     }
 
     #[test]

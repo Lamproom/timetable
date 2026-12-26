@@ -18,11 +18,12 @@ use anyhow::Result;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use timetable_core::config::Config;
-use timetable_core::fetch::{self, Location};
+use timetable_core::fetch::{self, Client, Fetched, Location, Validators};
 use timetable_core::model::{Event, Focus, Quiet, Snapshot, Source};
 use timetable_core::protocol::{
     Event as BoardEvent, FocusAction, QuietAction, Reply, Request, SubKind,
@@ -32,6 +33,14 @@ use timetable_core::{agenda, expand, ical, now, now_secs, paths, quiet as quiet_
 
 /// How often the config file is checked for changes.
 const CONFIG_EVERY: Duration = Duration::from_secs(2);
+/// How often `calendar.away_feeds` are polled.
+const AWAY_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Rewrite `agenda.json` at least this often even when events match, so the
+/// cached `fetched_at` does not age past the startup limit.
+const CACHE_MAX_AGE: f64 = 3600.0;
+/// Single events are kept this many days back (covers one year plus the full
+/// leading weeks of a 6-week month grid after stepping back a year).
+const PRUNE_DAYS: i64 = 410;
 /// After a failed fetch, try again sooner than the refresh interval.
 const RETRY: Duration = Duration::from_secs(60);
 /// The longest wait between reads whose address command fails.
@@ -43,20 +52,37 @@ const MAX_REQUEST: u64 = 64 * 1024;
 /// Reminders sent on one wake; any more share one notification.
 const MAX_DUE: usize = 5;
 
+#[inline]
+fn trim_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 struct State {
     cfg: Config,
     cfg_error: Option<String>,
     events: Vec<Event>,
     fetched_at: Option<f64>,
+    cache_saved_at: Option<f64>,
     attempted_at: Option<f64>,
     error: Option<String>,
     cached: bool,
     /// The address `url_command` printed, kept until it stops working.
     location: Option<Location>,
-    /// Locations, parsed feeds, and matched events for `calendar.away_feeds`.
+    /// Conditional GET validators for the primary feed.
+    validators: Option<Validators>,
+    /// Window `(from, to)` used for the last primary expansion.
+    last_window: Option<(i64, i64)>,
+    /// Locations, validators, parsed feeds, warnings and matched events for
+    /// `calendar.away_feeds`.
     away_locations: Vec<Option<Location>>,
+    away_validators: Vec<Option<Validators>>,
     away_feeds: Vec<Option<Arc<ical::Feed>>>,
     away_events: Vec<Vec<Event>>,
+    away_warnings: Vec<Vec<String>>,
+    away_fetched_at: Option<Instant>,
     focus: Option<Focus>,
     /// Manual quiet state or away override.
     quiet: Quiet,
@@ -72,19 +98,19 @@ struct State {
     feed: Option<Arc<ical::Feed>>,
     /// The calendar holds events Google made, so they open there.
     google: bool,
-    /// What in the last read could not be understood.
+    /// Warnings from the primary calendar's last read.
+    primary_warnings: Vec<String>,
+    /// Primary warnings combined with away-feed warnings.
     warnings: Vec<String>,
     /// Reads in a row whose address command or address failed.
     backoff: u32,
     fetching_since: Option<f64>,
-    ticked_at: f64,
     /// Where files are written, off the lock.
     disk: mpsc::Sender<Save>,
     /// A fetch was asked for (start, `timetable refresh`, a config change).
     fetch_now: bool,
-    snap: Snapshot,
-    /// The snapshot last sent to the drawer, without its time.
-    board_sig: String,
+    /// Whether a board snapshot field changed since the last broadcast.
+    board_dirty: bool,
     boards: Vec<Sub>,
     bars: Vec<Sub>,
     /// The last subscriber's number.
@@ -98,8 +124,12 @@ struct State {
 
 pub struct Daemon {
     state: Mutex<State>,
+    tick_mu: Mutex<()>,
     /// Wakes the ticker (a new agenda, a focus change).
     tick: Condvar,
+    tick_dirty: AtomicBool,
+    focus_active: AtomicBool,
+    ticked_at: AtomicU64,
     /// Wakes the fetcher.
     fetch: Condvar,
 }
@@ -110,6 +140,16 @@ impl Daemon {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn ticked(&self) -> f64 {
+        f64::from_bits(self.ticked_at.load(Ordering::Relaxed))
+    }
+}
+
+fn wake_ticker(d: &Daemon) {
+    let _g = d.tick_mu.lock().unwrap_or_else(|e| e.into_inner());
+    d.tick_dirty.store(true, Ordering::Release);
+    d.tick.notify_all();
 }
 
 fn send_line(s: &mut Stream, line: &str) -> bool {
@@ -182,9 +222,21 @@ fn load_cache() -> Option<Cache> {
     serde_json::from_str(&text).ok()
 }
 
+#[derive(serde::Serialize)]
+struct CacheRef<'a> {
+    fetched_at: f64,
+    events: &'a [Event],
+}
+
 fn save_cache(fetched_at: f64, events: &[Event]) {
-    let body = serde_json::json!({ "fetched_at": fetched_at, "events": events });
-    if let Err(e) = paths::write_private(&paths::agenda_cache(), body.to_string().as_bytes()) {
+    let body = match serde_json::to_vec(&CacheRef { fetched_at, events }) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("timetable: cannot encode the agenda cache: {e}");
+            return;
+        }
+    };
+    if let Err(e) = paths::write_private(&paths::agenda_cache(), &body) {
         eprintln!("timetable: cannot write the agenda cache: {e}");
     }
 }
@@ -281,7 +333,7 @@ fn prune_reminded(set: &mut HashSet<String>, now: i64) -> Vec<String> {
 
 // ---- the snapshot and what it feeds
 
-fn snapshot(st: &State) -> Snapshot {
+fn snapshot_at(st: &State, ticked_at: f64) -> Snapshot {
     let n = now_secs();
     Snapshot {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -299,8 +351,12 @@ fn snapshot(st: &State) -> Snapshot {
         warnings: st.warnings.clone(),
         google: st.google || st.events.iter().any(is_google),
         fetching_since: st.fetching_since,
-        ticked_at: st.ticked_at,
+        ticked_at,
     }
+}
+
+fn snapshot(d: &Daemon, st: &State) -> Snapshot {
+    snapshot_at(st, d.ticked())
 }
 
 fn is_google(e: &Event) -> bool {
@@ -308,30 +364,24 @@ fn is_google(e: &Event) -> bool {
 }
 
 /// Recomputes the snapshot and pushes what changed: the bar line to bar
-/// subscribers, the snapshot to the drawer.
-fn refresh(st: &mut State) {
-    let snap = snapshot(st);
+/// subscribers, the snapshot to the drawer when mutated and connected.
+fn refresh(st: &mut State, ticked_at: f64) {
+    let snap = snapshot_at(st, ticked_at);
     let bar = serde_json::to_string(&crate::bar::line(&snap, &st.cfg, snap.now as i64))
         .unwrap_or_default();
     if bar != st.bar_line {
         st.bar_line = bar.clone();
         broadcast(&mut st.bars, &bar);
     }
-    let sig = serde_json::to_string(&Snapshot {
-        now: 0.0,
-        ticked_at: 0.0,
-        fetching_since: None,
-        ..snap.clone()
-    })
-    .unwrap_or_default();
-    if sig != st.board_sig {
-        st.board_sig = sig;
-        let ev = event_line(&BoardEvent::Snapshot {
-            snapshot: Box::new(snap.clone()),
-        });
-        broadcast(&mut st.boards, &ev);
+    if st.board_dirty {
+        st.board_dirty = false;
+        if !st.boards.is_empty() {
+            let ev = event_line(&BoardEvent::Snapshot {
+                snapshot: Box::new(snap),
+            });
+            broadcast(&mut st.boards, &ev);
+        }
     }
-    st.snap = snap;
 }
 
 // ---- reading the calendar
@@ -342,39 +392,69 @@ fn same_calendar(st: &State, cfg: &Config) -> bool {
     st.cfg.calendar == cfg.calendar && st.cfg.clock.zone == cfg.clock.zone
 }
 
-/// Reads every configured `calendar.away_feeds` entry, keeping only matched
-/// away events. A failed read keeps the previous matched events for that feed
-/// so a transient blip does not un-quiet an active vacation.
+/// Reads every configured `calendar.away_feeds` entry when due, keeping only
+/// matched away events. Returns `(changed, events, warnings)`. A failed read
+/// keeps the previous matched events for that feed so a transient blip does
+/// not un-quiet an active vacation.
+#[allow(clippy::too_many_arguments)]
 fn fetch_away_feeds(
     d: &Shared,
+    client: &mut Client,
     cfg: &Config,
     zone: chrono_tz::Tz,
     from: i64,
     to: i64,
     timeout: Duration,
-) -> (Vec<Event>, Vec<String>) {
+    window_changed: bool,
+) -> (bool, Vec<Event>, Vec<String>) {
     let count = cfg.calendar.away_feeds.len();
     if count == 0 {
         let mut st = d.lock();
         if same_calendar(&st, cfg) {
+            let had = !st.away_events.is_empty() || !st.away_warnings.is_empty();
             st.away_locations.clear();
+            st.away_validators.clear();
             st.away_feeds.clear();
             st.away_events.clear();
+            st.away_warnings.clear();
+            st.away_fetched_at = None;
+            return (had, vec![], vec![]);
         }
-        return (vec![], vec![]);
+        return (false, vec![], vec![]);
     }
-    let (mut locs, mut feeds, mut prev_events) = {
+    let (mut locs, mut vals, mut feeds, mut prev_events, mut prev_warnings) = {
         let st = d.lock();
+        let due = window_changed || st.away_fetched_at.is_none_or(|t| t.elapsed() >= AWAY_EVERY);
+        if !due {
+            let merged = st
+                .away_events
+                .iter()
+                .flat_map(|v| v.iter().cloned())
+                .collect();
+            let warnings = st
+                .away_warnings
+                .iter()
+                .flat_map(|v| v.iter().cloned())
+                .collect();
+            return (false, merged, warnings);
+        }
         let mut locs = st.away_locations.clone();
+        let mut vals = st.away_validators.clone();
         let mut feeds = st.away_feeds.clone();
         let mut evs = st.away_events.clone();
+        let mut warns = st.away_warnings.clone();
         locs.resize(count, None);
+        vals.resize(count, None);
         feeds.resize(count, None);
         evs.resize(count, vec![]);
-        (locs, feeds, evs)
+        warns.resize(count, vec![]);
+        (locs, vals, feeds, evs, warns)
     };
+    let mut all_ok = true;
+    let mut changed = false;
     let mut merged = vec![];
     let mut warnings = vec![];
+    let mut old_feeds = vec![];
     for (i, af) in cfg.calendar.away_feeds.iter().enumerate() {
         let src = fetch::source_of(&af.file, &af.url, &af.url_command);
         let loc = match locs[i].clone().filter(|_| src == Source::Command) {
@@ -387,73 +467,149 @@ fn fetch_away_feeds(
                     l
                 }
                 Err(e) => {
-                    warnings.push(format!("away feed {}: {e:#}", i + 1));
+                    all_ok = false;
+                    let w = vec![format!("away feed {}: {e:#}", i + 1)];
+                    warnings.extend(w.iter().cloned());
+                    prev_warnings[i] = w;
                     merged.extend(prev_events[i].iter().cloned());
                     continue;
                 }
             },
         };
-        match fetch::read(&loc, timeout) {
-            Ok(text) => {
-                let feed = ical::parse(&text, None);
+        let send_vals = vals[i].as_ref().filter(|_| !window_changed);
+        match client.read(&loc, timeout, send_vals) {
+            Ok(Fetched::Modified { text, validators }) => {
+                let feed = ical::parse_unfolded_away(&text, &af.titles);
                 drop(text);
                 let x = expand::expand_away_feed(&feed, zone, from, to, &af.titles, i);
-                for w in expand::warnings(&feed, &x) {
-                    warnings.push(format!("away feed {}: {w}", i + 1));
+                let w: Vec<String> = expand::warnings(&feed, &x)
+                    .into_iter()
+                    .map(|msg| format!("away feed {}: {msg}", i + 1))
+                    .collect();
+                warnings.extend(w.iter().cloned());
+                prev_warnings[i] = w;
+                if prev_events[i] != x.events {
+                    changed = true;
                 }
                 merged.extend(x.events.iter().cloned());
                 prev_events[i] = x.events;
-                feeds[i] = Some(Arc::new(feed));
+                vals[i] = Some(validators);
+                if let Some(old) = feeds[i].replace(Arc::new(feed)) {
+                    old_feeds.push(old);
+                }
+            }
+            Ok(Fetched::NotModified { validators }) => {
+                vals[i] = Some(validators);
+                if window_changed {
+                    if let Some(feed) = &feeds[i] {
+                        let x = expand::expand_away_feed(feed, zone, from, to, &af.titles, i);
+                        let w: Vec<String> = expand::warnings(feed, &x)
+                            .into_iter()
+                            .map(|msg| format!("away feed {}: {msg}", i + 1))
+                            .collect();
+                        prev_warnings[i] = w;
+                        if prev_events[i] != x.events {
+                            changed = true;
+                        }
+                        prev_events[i] = x.events;
+                    }
+                }
+                warnings.extend(prev_warnings[i].iter().cloned());
+                merged.extend(prev_events[i].iter().cloned());
             }
             Err(e) => {
+                all_ok = false;
                 eprintln!("timetable: away feed {} fetch failed: {e}", i + 1);
-                warnings.push(format!("away feed {}: {}", i + 1, e.message));
+                let w = vec![format!("away feed {}: {}", i + 1, e.message)];
+                warnings.extend(w.iter().cloned());
+                prev_warnings[i] = w;
                 if e.auth {
                     locs[i] = None;
+                    vals[i] = None;
                 }
                 merged.extend(prev_events[i].iter().cloned());
             }
         }
     }
-    let mut st = d.lock();
-    if same_calendar(&st, cfg) {
-        st.away_locations = locs;
-        st.away_feeds = feeds;
-        st.away_events = prev_events;
-    }
-    (merged, warnings)
+    let dropped = {
+        let mut st = d.lock();
+        if same_calendar(&st, cfg) {
+            st.away_locations = locs;
+            st.away_validators = vals;
+            let old = std::mem::replace(&mut st.away_feeds, feeds);
+            st.away_events = prev_events;
+            st.away_warnings = prev_warnings;
+            if all_ok {
+                st.away_fetched_at = Some(Instant::now());
+            } else {
+                st.away_fetched_at = None;
+            }
+            old
+        } else {
+            vec![]
+        }
+    };
+    drop(dropped);
+    drop(old_feeds);
+    (changed, merged, warnings)
+}
+
+fn combine_warnings(primary: &[String], away: &[String]) -> Vec<String> {
+    let mut out = primary.to_vec();
+    out.extend(away.iter().cloned());
+    out
 }
 
 /// One fetch, run on the fetcher thread without the lock.
-fn fetch_once(d: &Shared) {
-    let (cfg, known) = {
+fn fetch_once(d: &Shared, client: &mut Client) {
+    let (cfg, known, validators, last_window) = {
         let mut st = d.lock();
         st.fetching_since = Some(now());
-        (st.cfg.clone(), st.location.clone())
+        (
+            st.cfg.clone(),
+            st.location.clone(),
+            st.validators.clone(),
+            st.last_window,
+        )
     };
     let src = fetch::source(&cfg);
-    let finish = |st: &mut State| {
+    let ticked_at = d.ticked();
+    let finish = |st: &mut State, board_changed: bool| {
         st.attempted_at = Some(now());
-        refresh(st);
-        d.tick.notify_all();
+        if board_changed {
+            st.board_dirty = true;
+        }
+        refresh(st, ticked_at);
     };
     if src == Source::None {
-        let mut st = d.lock();
-        if !same_calendar(&st, &cfg) {
-            return;
-        }
-        st.events.clear();
-        st.feed = None;
-        st.google = false;
-        st.warnings.clear();
-        st.fetched_at = None;
-        st.error = None;
-        st.location = None;
-        st.away_locations.clear();
-        st.away_feeds.clear();
-        st.away_events.clear();
-        st.backoff = 0;
-        finish(&mut st);
+        let old_feed = {
+            let mut st = d.lock();
+            if !same_calendar(&st, &cfg) {
+                return;
+            }
+            st.events.clear();
+            let old = st.feed.take();
+            st.google = false;
+            st.primary_warnings.clear();
+            st.warnings.clear();
+            st.fetched_at = None;
+            st.cache_saved_at = None;
+            st.error = None;
+            st.location = None;
+            st.validators = None;
+            st.last_window = None;
+            st.away_locations.clear();
+            st.away_validators.clear();
+            st.away_feeds.clear();
+            st.away_events.clear();
+            st.away_warnings.clear();
+            st.away_fetched_at = None;
+            st.backoff = 0;
+            finish(&mut st, true);
+            old
+        };
+        drop(old_feed);
+        wake_ticker(d);
         return;
     }
     let loc = match known.filter(|_| src == Source::Command) {
@@ -477,25 +633,32 @@ fn fetch_once(d: &Shared) {
                 }
                 st.error = Some(format!("{e:#}"));
                 st.backoff = st.backoff.saturating_add(1);
-                finish(&mut st);
+                finish(&mut st, true);
+                drop(st);
+                wake_ticker(d);
                 return;
             }
         },
     };
     let timeout = Duration::from_secs(cfg.calendar.timeout.max(5));
     let started = Instant::now();
-    match fetch::read(&loc, timeout) {
-        Ok(text) => {
-            let zone = cfg.local_zone();
-            let feed = ical::parse(&text, fetch::owner(&cfg, &loc).as_deref());
+    let zone = cfg.local_zone();
+    let n = now_secs();
+    let (from, to) = expand::window(n, zone, cfg.calendar.past_days, cfg.calendar.future_days);
+    let window_changed = last_window != Some((from, to));
+    let send_vals = validators.as_ref().filter(|_| !window_changed);
+    match client.read(&loc, timeout, send_vals) {
+        Ok(Fetched::Modified {
+            text,
+            validators: next_vals,
+        }) => {
+            let mut feed = ical::parse_unfolded(&text, fetch::owner(&cfg, &loc).as_deref());
             drop(text);
-            let n = now_secs();
-            let (from, to) =
-                expand::window(n, zone, cfg.calendar.past_days, cfg.calendar.future_days);
             let mut x = expand::expand_with(&feed, zone, from, to, &cfg.calendar.away);
             agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
-            let mut warnings = expand::warnings(&feed, &x);
-            let (away_events, away_warnings) = fetch_away_feeds(d, &cfg, zone, from, to, timeout);
+            let primary_warnings = expand::warnings(&feed, &x);
+            let (_, away_events, away_warnings) =
+                fetch_away_feeds(d, client, &cfg, zone, from, to, timeout, window_changed);
             if !away_events.is_empty() {
                 x.events.extend(away_events);
                 x.events.sort_by(|a, b| {
@@ -503,10 +666,10 @@ fn fetch_once(d: &Shared) {
                         .cmp(&(b.start, !b.all_day, &b.title, &b.uid))
                 });
             }
-            warnings.extend(away_warnings);
+            let warnings = combine_warnings(&primary_warnings, &away_warnings);
+            let total_events = feed.events.len();
             eprintln!(
-                "timetable: read {} events, {} in the window, in {:.1} s{}",
-                feed.events.len(),
+                "timetable: read {total_events} events, {} in the window, in {:.1} s{}",
                 x.events.len(),
                 started.elapsed().as_secs_f64(),
                 if warnings.is_empty() {
@@ -515,38 +678,166 @@ fn fetch_once(d: &Shared) {
                     format!(" ({})", warnings.join("; "))
                 }
             );
-            let at = now();
-            if !same_calendar(&d.lock(), &cfg) {
-                return;
-            }
-            save_cache(at, &x.events);
             let owner = feed.owner.clone();
             let google = feed
                 .events
                 .iter()
                 .any(|e| timetable_core::links::google_id(&e.uid).is_some());
+            let active_uids: HashSet<String> = x.events.iter().map(|e| e.uid.clone()).collect();
+            expand::shrink_feed(
+                &mut feed,
+                &active_uids,
+                zone,
+                from,
+                to,
+                n - PRUNE_DAYS * 86400,
+            );
+            let at = now();
+            let should_save = {
+                let st = d.lock();
+                if !same_calendar(&st, &cfg) {
+                    return;
+                }
+                st.events != x.events || st.cache_saved_at.is_none_or(|t| at - t >= CACHE_MAX_AGE)
+            };
+            if should_save {
+                save_cache(at, &x.events);
+            }
             let feed = Arc::new(feed);
+            let old_feed = {
+                let mut st = d.lock();
+                if !same_calendar(&st, &cfg) {
+                    return;
+                }
+                st.events = x.events;
+                st.calendar = owner;
+                st.google = google;
+                st.primary_warnings = primary_warnings;
+                st.warnings = warnings;
+                let old = st.feed.replace(feed);
+                st.validators = Some(next_vals);
+                st.last_window = Some((from, to));
+                st.fetched_at = Some(at);
+                if should_save {
+                    st.cache_saved_at = Some(at);
+                }
+                st.error = None;
+                st.backoff = 0;
+                st.cached = false;
+                if let Some(f) = st.focus {
+                    let c = agenda::clamp_focus(f, &st.events, n, st.quiet, &st.cfg);
+                    if c != f {
+                        st.focus = Some(c);
+                        let _ = st.disk.send(Save::Focus(Some(c)));
+                    }
+                }
+                d.focus_active
+                    .store(st.focus.is_some_and(|f| f.running(n)), Ordering::Release);
+                finish(&mut st, true);
+                old
+            };
+            drop(old_feed);
+            trim_memory();
+            wake_ticker(d);
+        }
+        Ok(Fetched::NotModified {
+            validators: next_vals,
+        }) => {
+            let (away_changed, away_events, away_warnings) =
+                fetch_away_feeds(d, client, &cfg, zone, from, to, timeout, window_changed);
+            let at = now();
+            if away_changed || window_changed {
+                let cached_feed = d.lock().feed.clone();
+                if let Some(feed) = cached_feed {
+                    let mut x = expand::expand_with(&feed, zone, from, to, &cfg.calendar.away);
+                    agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
+                    let primary_warnings = expand::warnings(&feed, &x);
+                    if !away_events.is_empty() {
+                        x.events.extend(away_events);
+                        x.events.sort_by(|a, b| {
+                            (a.start, !a.all_day, &a.title, &a.uid)
+                                .cmp(&(b.start, !b.all_day, &b.title, &b.uid))
+                        });
+                    }
+                    let warnings = combine_warnings(&primary_warnings, &away_warnings);
+                    let should_save = {
+                        let st = d.lock();
+                        if !same_calendar(&st, &cfg) {
+                            return;
+                        }
+                        st.events != x.events
+                            || st.cache_saved_at.is_none_or(|t| at - t >= CACHE_MAX_AGE)
+                    };
+                    if should_save {
+                        save_cache(at, &x.events);
+                    }
+                    let mut st = d.lock();
+                    if !same_calendar(&st, &cfg) {
+                        return;
+                    }
+                    let mut focus_changed = false;
+                    let board_changed = st.events != x.events
+                        || st.warnings != warnings
+                        || st.error.is_some()
+                        || st.cached;
+                    st.events = x.events;
+                    st.primary_warnings = primary_warnings;
+                    st.warnings = warnings;
+                    st.validators = Some(next_vals);
+                    st.last_window = Some((from, to));
+                    st.fetched_at = Some(at);
+                    if should_save {
+                        st.cache_saved_at = Some(at);
+                    }
+                    st.error = None;
+                    st.backoff = 0;
+                    st.cached = false;
+                    if let Some(f) = st.focus {
+                        let c = agenda::clamp_focus(f, &st.events, n, st.quiet, &st.cfg);
+                        if c != f {
+                            st.focus = Some(c);
+                            focus_changed = true;
+                            let _ = st.disk.send(Save::Focus(Some(c)));
+                        }
+                    }
+                    d.focus_active
+                        .store(st.focus.is_some_and(|f| f.running(n)), Ordering::Release);
+                    finish(&mut st, board_changed || focus_changed);
+                    drop(st);
+                    wake_ticker(d);
+                    return;
+                }
+            }
+            let stale_cache = {
+                let st = d.lock();
+                if !same_calendar(&st, &cfg) {
+                    return;
+                }
+                st.cache_saved_at
+                    .is_none_or(|t| at - t >= CACHE_MAX_AGE)
+                    .then(|| st.events.clone())
+            };
+            if let Some(events) = stale_cache {
+                save_cache(at, &events);
+            }
             let mut st = d.lock();
             if !same_calendar(&st, &cfg) {
                 return;
             }
-            st.events = x.events;
-            st.calendar = owner;
-            st.google = google;
+            let warnings = combine_warnings(&st.primary_warnings, &away_warnings);
+            let board_changed = st.warnings != warnings || st.error.is_some() || st.cached;
             st.warnings = warnings;
-            st.feed = Some(feed);
+            st.validators = Some(next_vals);
             st.fetched_at = Some(at);
+            if st.cache_saved_at.is_none_or(|t| at - t >= CACHE_MAX_AGE) {
+                st.cache_saved_at = Some(at);
+            }
             st.error = None;
             st.backoff = 0;
             st.cached = false;
-            if let Some(f) = st.focus {
-                let c = agenda::clamp_focus(f, &st.events, n, st.quiet, &st.cfg);
-                if c != f {
-                    st.focus = Some(c);
-                    let _ = st.disk.send(Save::Focus(Some(c)));
-                }
-            }
-            finish(&mut st);
+            finish(&mut st, board_changed);
+            drop(st);
+            wake_ticker(d);
         }
         Err(e) => {
             eprintln!("timetable: fetch failed: {e}");
@@ -558,11 +849,14 @@ fn fetch_once(d: &Shared) {
             if e.auth {
                 // The address may have changed: ask the command again.
                 st.location = None;
+                st.validators = None;
                 st.backoff = st.backoff.saturating_add(1);
             } else {
                 st.backoff = 0;
             }
-            finish(&mut st);
+            finish(&mut st, true);
+            drop(st);
+            wake_ticker(d);
         }
     }
 }
@@ -581,14 +875,17 @@ fn next_read(refresh: u64, failing: bool, backoff: u32) -> Duration {
 }
 
 fn fetcher(d: Shared) {
+    let initial_timeout = Duration::from_secs(d.lock().cfg.calendar.timeout.max(5));
+    let mut client = Client::new(initial_timeout);
     loop {
-        let fine = catch_unwind(AssertUnwindSafe(|| fetch_once(&d))).is_ok();
+        let fine = catch_unwind(AssertUnwindSafe(|| fetch_once(&d, &mut client))).is_ok();
         let mut st = d.lock();
         st.fetching_since = None;
         if !fine {
             st.error = Some("reading the calendar failed inside Timetable (see its log)".into());
             st.attempted_at = Some(now());
-            refresh(&mut st);
+            st.board_dirty = true;
+            refresh(&mut st, d.ticked());
         }
         let every = next_read(st.cfg.calendar.refresh, st.error.is_some(), st.backoff);
         let deadline = Instant::now() + every;
@@ -616,11 +913,14 @@ fn housekeeping(d: &Shared, st: &mut State) {
     let q = st.quiet.active(n);
     if q != st.quiet {
         st.quiet = q;
+        st.board_dirty = true;
         let _ = st.disk.send(Save::Quiet(q));
     }
     // A focus block that ended.
     if let Some(f) = st.focus.filter(|f| !f.running(n)) {
         st.focus = None;
+        st.board_dirty = true;
+        d.focus_active.store(false, Ordering::Release);
         let _ = st.disk.send(Save::Focus(None));
         // Do not announce one that ended long ago (the machine slept).
         if n - f.end < 120 {
@@ -710,6 +1010,8 @@ struct Watch {
     missing: bool,
     /// The socket this daemon bound.
     socket: Option<(u64, u64)>,
+    /// Next clock boundary when housekeeping and refresh must run.
+    next_clock: f64,
 }
 
 impl Watch {
@@ -733,24 +1035,44 @@ impl Watch {
     }
 }
 
-/// One wake of the ticker.
+/// One wake of the ticker. Config and socket checks run every 2 seconds
+/// without locking `state`; housekeeping and refresh run only when the config
+/// changes, a focus block is active, a mutation woke the ticker, or the minute
+/// deadline elapses.
 fn tick(d: &Shared, watch: &mut Watch) {
+    let n = now();
+    let step = if d.focus_active.load(Ordering::Acquire) {
+        1.0
+    } else {
+        60.0
+    };
+    if watch.next_clock == 0.0 || watch.next_clock - n > step + 1.0 {
+        watch.next_clock = ((n / step).floor() + 1.0) * step + 0.02;
+    }
+    let wait = if watch.next_clock <= n {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64((watch.next_clock - n).min(60.0)).min(CONFIG_EVERY)
+    };
     {
-        let st = d.lock();
-        let n = now();
-        // The next minute (the clock), or the next second while a focus
-        // block counts down.
-        let focus = st.focus.is_some_and(|f| f.running(n as i64));
-        let step = if focus { 1.0 } else { 60.0 };
-        let next = ((n / step).floor() + 1.0) * step + 0.02;
-        let wait = Duration::from_secs_f64((next - n).clamp(0.01, 60.0)).min(CONFIG_EVERY);
-        drop(d.tick.wait_timeout(st, wait));
+        let guard = d.tick_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.tick_dirty.load(Ordering::Acquire) && !wait.is_zero() {
+            let _ = d.tick.wait_timeout(guard, wait);
+        }
     }
     // Files are looked at without the lock.
     let change = watch.look();
     if watch.socket.is_some() && timetable_core::transport::socket_identity() != watch.socket {
         eprintln!("timetable: the socket is gone; stopping so the bar starts a new daemon");
         std::process::exit(1);
+    }
+    let now_f = now();
+    d.ticked_at.store(now_f.to_bits(), Ordering::Relaxed);
+    let dirty = d.tick_dirty.swap(false, Ordering::AcqRel);
+    let focus = d.focus_active.load(Ordering::Acquire);
+    let clock_due = now_f >= watch.next_clock;
+    if change.is_none() && !dirty && !focus && !clock_due {
+        return;
     }
     let mut st = d.lock();
     match change {
@@ -759,11 +1081,17 @@ fn tick(d: &Shared, watch: &mut Watch) {
                 cfg.calendar != st.cfg.calendar || cfg.clock.zone != st.cfg.clock.zone;
             st.cfg = cfg;
             st.cfg_error = None;
+            st.board_dirty = true;
             if source_changed {
                 st.location = None;
+                st.validators = None;
+                st.last_window = None;
                 st.away_locations.clear();
+                st.away_validators.clear();
                 st.away_feeds.clear();
                 st.away_events.clear();
+                st.away_warnings.clear();
+                st.away_fetched_at = None;
                 st.backoff = 0;
                 st.fetch_now = true;
                 d.fetch.notify_all();
@@ -772,12 +1100,18 @@ fn tick(d: &Shared, watch: &mut Watch) {
         Some(Err(e)) => {
             eprintln!("timetable: {e}");
             st.cfg_error = Some(format!("keeping the last good one: {e}"));
+            st.board_dirty = true;
         }
         None => {}
     }
-    st.ticked_at = now();
     housekeeping(d, &mut st);
-    refresh(&mut st);
+    let focus_now = st.focus.is_some_and(|f| f.running(now_f as i64));
+    d.focus_active.store(focus_now, Ordering::Release);
+    refresh(&mut st, now_f);
+    let next_step = if focus_now { 1.0 } else { 60.0 };
+    if clock_due || dirty || focus_now {
+        watch.next_clock = ((now_f / next_step).floor() + 1.0) * next_step + 0.02;
+    }
 }
 
 fn ticker(d: Shared, mut watch: Watch) {
@@ -857,6 +1191,9 @@ fn open_board(d: &Shared, ev: BoardEvent) -> Reply {
     };
     for _ in 0..10 {
         std::thread::sleep(Duration::from_millis(30));
+        if !d.lock().boards.is_empty() {
+            break;
+        }
         if let Ok(Some(status)) = child.try_wait() {
             return failed(format!(
                 "the drawer stopped as it started ({status}); see {}",
@@ -871,7 +1208,8 @@ fn open_board(d: &Shared, ev: BoardEvent) -> Reply {
 }
 
 /// The event with this key (`uid@start`): from the agenda, else from the
-/// last read, which reaches every month.
+/// last read (recurring series, and single events within ~410 days;
+/// out-of-window events omit `organizer` and `attendees`).
 fn find_event(d: &Shared, key: &str) -> Option<Event> {
     let (feed, zone) = {
         let st = d.lock();
@@ -929,7 +1267,8 @@ fn do_join(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, Strin
     let done = crate::act::join(&cfg, &e).map_err(|e| format!("{e:#}"))?;
     let mut st = d.lock();
     mark_joined(&mut st.joined, e.key(), now_secs());
-    refresh(&mut st);
+    st.board_dirty = true;
+    refresh(&mut st, d.ticked());
     Ok(done)
 }
 
@@ -1040,8 +1379,12 @@ fn focus(d: &Shared, action: FocusAction) -> Reply {
             ..Reply::ok()
         }
     };
-    refresh(&mut st);
-    d.tick.notify_all();
+    d.focus_active
+        .store(st.focus.is_some_and(|f| f.running(n)), Ordering::Release);
+    st.board_dirty = true;
+    refresh(&mut st, d.ticked());
+    drop(st);
+    wake_ticker(d);
     reply
 }
 
@@ -1091,8 +1434,10 @@ fn quiet(d: &Shared, action: QuietAction, until: Option<i64>) -> Reply {
     };
     st.quiet = next;
     let _ = st.disk.send(Save::Quiet(next));
-    refresh(&mut st);
-    d.tick.notify_all();
+    st.board_dirty = true;
+    refresh(&mut st, d.ticked());
+    drop(st);
+    wake_ticker(d);
     Reply {
         message: Some(message),
         ..Reply::ok()
@@ -1181,7 +1526,7 @@ fn subscribe(d: &Shared, kind: SubKind, stream: Stream, mut reader: BufReader<St
         match kind {
             SubKind::Board => {
                 let ev = event_line(&BoardEvent::Snapshot {
-                    snapshot: Box::new(snapshot(&st)),
+                    snapshot: Box::new(snapshot(d, &st)),
                 });
                 sub.send(&ev.into());
                 if let Some(p) = st.pending.take() {
@@ -1235,7 +1580,7 @@ fn handle(d: Shared, stream: Stream) {
                 ..Reply::ok()
             },
             Request::Snapshot => Reply {
-                snapshot: Some(Box::new(snapshot(&d.lock()))),
+                snapshot: Some(Box::new(snapshot(&d, &d.lock()))),
                 ..Reply::ok()
             },
             Request::Subscribe { kind } => {
@@ -1272,9 +1617,13 @@ fn handle(d: Shared, stream: Stream) {
             Request::Refresh => {
                 let mut st = d.lock();
                 st.fetch_now = true;
-                // A refresh also asks the command for the address again.
+                // A refresh also asks the command for the address again and
+                // bypasses cached validators and away-feed cadence.
                 st.location = None;
+                st.validators = None;
                 st.away_locations.clear();
+                st.away_validators.clear();
+                st.away_fetched_at = None;
                 st.backoff = 0;
                 d.fetch.notify_all();
                 Reply::ok()
@@ -1322,6 +1671,7 @@ pub fn run() -> Result<i32> {
         );
     }));
     let listener = Listener::bind()?;
+    paths::rotate_log(&paths::daemon_log(), paths::MAX_LOG_BYTES);
     let socket = timetable_core::transport::socket_identity();
     let mtime = config_mtime();
     let (cfg, cfg_error) = Config::load();
@@ -1342,18 +1692,26 @@ pub fn run() -> Result<i32> {
     let has_source = fetch::source(&cfg) != Source::None;
     let (disk, saves) = mpsc::channel();
     std::thread::spawn(move || writer(saves));
+    let started_at = now();
+    let initial_focus_active = focus.is_some_and(|f| f.running(n));
     let mut st = State {
         cfg,
         cfg_error,
         events: vec![],
         fetched_at: None,
+        cache_saved_at: None,
         attempted_at: None,
         error: None,
         cached: false,
         location: None,
+        validators: None,
+        last_window: None,
         away_locations: vec![],
+        away_validators: vec![],
         away_feeds: vec![],
         away_events: vec![],
+        away_warnings: vec![],
+        away_fetched_at: None,
         focus,
         quiet,
         reminded: load_reminded(),
@@ -1361,14 +1719,13 @@ pub fn run() -> Result<i32> {
         calendar: None,
         feed: None,
         google: false,
+        primary_warnings: vec![],
         warnings: vec![],
         backoff: 0,
         fetching_since: None,
-        ticked_at: now(),
         disk,
         fetch_now: false,
-        snap: Snapshot::default(),
-        board_sig: String::new(),
+        board_dirty: false,
         boards: vec![],
         bars: vec![],
         sub_id: 0,
@@ -1380,12 +1737,17 @@ pub fn run() -> Result<i32> {
     if let (Some(c), true) = (cache, has_source) {
         st.events = c.events;
         st.fetched_at = Some(c.fetched_at);
+        st.cache_saved_at = Some(c.fetched_at);
         st.cached = true;
     }
-    refresh(&mut st);
+    refresh(&mut st, started_at);
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(st),
+        tick_mu: Mutex::new(()),
         tick: Condvar::new(),
+        tick_dirty: AtomicBool::new(false),
+        focus_active: AtomicBool::new(initial_focus_active),
+        ticked_at: AtomicU64::new(started_at.to_bits()),
         fetch: Condvar::new(),
     });
     {
@@ -1399,6 +1761,7 @@ pub fn run() -> Result<i32> {
             mtime,
             missing: false,
             socket,
+            next_clock: 0.0,
         };
         std::thread::spawn(move || ticker(d, watch));
     }

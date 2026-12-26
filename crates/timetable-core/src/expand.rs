@@ -232,6 +232,9 @@ fn rule_starts(e: &RawEvent, rule: &str, local: Tz, from: i64, to: i64) -> Optio
     let bounded = until.is_some() || rest.contains("COUNT=");
     if let Some(u) = until {
         let u = until_instant(&u, &start, local)?;
+        if u < from {
+            return Some(vec![]);
+        }
         if u < first {
             // Ends before it starts: only DTSTART itself.
             return Some(vec![first]);
@@ -487,11 +490,25 @@ fn recurrence_instant(e: &RawEvent, master: Option<&RawEvent>, local: Tz) -> Opt
 /// newest, by `SEQUENCE`, and of equal ones the last. Two events that share
 /// a UID and a `SEQUENCE` but start apart both stay: missing a meeting is
 /// worse than showing one twice.
-fn newest(feed: &Feed) -> Vec<&RawEvent> {
+fn newest<'a>(feed: &'a Feed, filter: Option<(&HashSet<&str>, &[String])>) -> Vec<&'a RawEvent> {
     type Id<'a> = (&'a str, Option<When>);
-    let mut kept: Vec<&RawEvent> = Vec::with_capacity(feed.events.len());
+    let mut kept: Vec<&RawEvent> = Vec::with_capacity(match filter {
+        Some((uids, _)) => uids.len().min(feed.events.len()),
+        None => feed.events.len(),
+    });
     let mut at: HashMap<Id, usize> = HashMap::new();
     for e in &feed.events {
+        if let Some((uids, pats)) = filter {
+            let keep = if e.uid.is_empty() {
+                let lower = e.summary.to_lowercase();
+                pats.iter().any(|p| lower.contains(p.as_str()))
+            } else {
+                uids.contains(e.uid.as_str())
+            };
+            if !keep {
+                continue;
+            }
+        }
         if e.uid.is_empty() {
             kept.push(e);
             continue;
@@ -513,6 +530,60 @@ fn newest(feed: &Feed) -> Vec<&RawEvent> {
         }
     }
     kept
+}
+
+/// Drops expired non-recurring events ending before `prune_before` (with a
+/// one-day safety cushion), and clears `organizer` and `attendees` from events
+/// outside `[from, to)` while preserving them on masters and `THISANDFUTURE`
+/// overrides whose UID is in `active_uids`.
+pub fn shrink_feed(
+    feed: &mut Feed,
+    active_uids: &HashSet<String>,
+    local: Tz,
+    from: i64,
+    to: i64,
+    prune_before: i64,
+) {
+    let referenced_uids: HashSet<String> = feed
+        .events
+        .iter()
+        .filter(|e| !e.uid.is_empty() && e.recurrence_id.is_some())
+        .map(|e| e.uid.clone())
+        .collect();
+    let cutoff = prune_before.saturating_sub(86400);
+    feed.events.retain(|e| {
+        let single = e.rrule.is_none()
+            && e.rdates.is_empty()
+            && e.periods.is_empty()
+            && e.recurrence_id.is_none()
+            && (e.uid.is_empty() || !referenced_uids.contains(&e.uid));
+        if !single {
+            return true;
+        }
+        let Some(start) = e.dtstart else {
+            return true;
+        };
+        let len = Length::of(e, None, local);
+        instant(&start, local) + len.most().max(1) >= cutoff
+    });
+    for e in &mut feed.events {
+        let active_series = !e.uid.is_empty()
+            && active_uids.contains(&e.uid)
+            && (e.recurrence_id.is_none() || e.this_and_future);
+        if active_series {
+            continue;
+        }
+        let in_window = e.dtstart.is_some_and(|start| {
+            let s = instant(&start, local);
+            let len = Length::of(e, None, local);
+            s < to && s + len.most().max(1) > from
+        });
+        if !in_window {
+            e.organizer = None;
+            e.attendees = Vec::new();
+        }
+    }
+    feed.events.shrink_to_fit();
 }
 
 /// Every occurrence overlapping `[from, to)`, sorted by start.
@@ -540,7 +611,18 @@ pub fn expand_away_feed(
     if pats.is_empty() {
         return Expanded::default();
     }
-    let mut x = expand(feed, local, from, to);
+    let matched_uids: HashSet<&str> = feed
+        .events
+        .iter()
+        .filter(|e| {
+            !e.uid.is_empty() && {
+                let lower = e.summary.to_lowercase();
+                pats.iter().any(|p| lower.contains(p.as_str()))
+            }
+        })
+        .map(|e| e.uid.as_str())
+        .collect();
+    let mut x = expand_core(feed, local, from, to, &[], Some((&matched_uids, &pats)));
     x.events.retain(|e| {
         let lower = e.title.to_lowercase();
         pats.iter().any(|p| lower.contains(p.as_str()))
@@ -558,6 +640,17 @@ pub fn expand_away_feed(
 /// non-external events whose title matches any `away` substring (any case)
 /// as `away` and `own`.
 pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) -> Expanded {
+    expand_core(feed, local, from, to, away, None)
+}
+
+fn expand_core(
+    feed: &Feed,
+    local: Tz,
+    from: i64,
+    to: i64,
+    away: &[String],
+    filter: Option<(&HashSet<&str>, &[String])>,
+) -> Expanded {
     let started = Instant::now();
     let mut out = Expanded::default();
     let away_pats: Vec<String> = away
@@ -565,7 +658,7 @@ pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) 
         .map(|t| t.trim().to_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
-    let events = newest(feed);
+    let events = newest(feed, filter);
     let mut masters: HashMap<&str, &RawEvent> = HashMap::new();
     for &e in events.iter().filter(|e| e.recurrence_id.is_none()) {
         masters.insert(e.uid.as_str(), e);
@@ -596,17 +689,14 @@ pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) 
             if off(e, master) {
                 continue;
             }
+            let s = instant(&start, local);
+            let len = Length::of(e, master, local);
+            if s >= to || s + len.most().max(1) <= from {
+                continue;
+            }
             let recur = recurrence_instant(e, master, local)
                 .map(|t| (t, e.recurrence_id.is_some_and(|r| r.is_date())));
-            let ev = occurrence(
-                e,
-                instant(&start, local),
-                Length::of(e, master, local),
-                local,
-                master,
-                recur,
-                &away_pats,
-            );
+            let ev = occurrence(e, s, len, local, master, recur, &away_pats);
             if overlaps(&ev, from, to) {
                 out.events.push(ev);
             }
@@ -617,8 +707,18 @@ pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) 
             continue;
         }
 
-        let zone = series_zone(&start, local);
         let len = Length::of(e, None, local);
+        let first = instant(&start, local);
+        if e.rrule.is_none()
+            && e.rdates.is_empty()
+            && e.periods.is_empty()
+            && changes.is_empty()
+            && (first >= to || first + len.most().max(1) <= from)
+        {
+            continue;
+        }
+
+        let zone = series_zone(&start, local);
         // How far a change to later occurrences moves them, in wall-clock
         // seconds, and how long they run then.
         let shifted: Vec<(i64, &RawEvent, Duration, Length)> = changes
@@ -641,7 +741,6 @@ pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) 
             .unwrap_or(0);
         let (lo, hi) = (from - longest - shift, to + shift);
 
-        let first = instant(&start, local);
         let mut starts = vec![];
         if let Some(rule) = &e.rrule {
             let rule = (started.elapsed() < BUDGET)
@@ -696,6 +795,9 @@ pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) 
                         continue;
                     }
                     let at = local_instant(wall(s, zone) + by, zone);
+                    if at >= to || at + len.most().max(1) <= from {
+                        continue;
+                    }
                     occurrence(c, at, len, local, Some(e), recur, &away_pats)
                 }
                 None => {
@@ -703,6 +805,9 @@ pub fn expand_with(feed: &Feed, local: Tz, from: i64, to: i64, away: &[String]) 
                         continue;
                     }
                     let len = periods.get(&s).map_or(len, |n| Length::Secs(*n));
+                    if s >= to || s + len.most().max(1) <= from {
+                        continue;
+                    }
                     occurrence(e, s, len, local, None, recur, &away_pats)
                 }
             };
@@ -1241,5 +1346,110 @@ END:VEVENT";
             let back: Event = serde_json::from_str(&json).unwrap();
             assert_eq!(&back, ev);
         }
+    }
+
+    #[test]
+    fn until_before_window_short_circuits_without_walking() {
+        // 1800 to 2020 daily exceeds MAX_STEPS (50,000), so without the
+        // UNTIL < from short-circuit rule_starts would return None (bad_rules == 1).
+        let x = one(
+            "DTSTART:18000101T120000Z\nRRULE:FREQ=DAILY;UNTIL=20200101T120000Z",
+            "2026-11-09 00:00",
+            "2026-11-25 00:00",
+        );
+        assert_eq!(x.bad_rules, 0);
+        assert!(x.events.is_empty());
+    }
+
+    #[test]
+    fn away_feed_prefilters_before_expanding() {
+        let body = "\
+BEGIN:VEVENT
+UID:match-1
+SUMMARY:Nate PTO
+DTSTART;VALUE=DATE:20261221
+DTEND;VALUE=DATE:20261222
+END:VEVENT
+BEGIN:VEVENT
+UID:unrelated-bad
+SUMMARY:Other Person
+DTSTART:20261221T100000Z
+RRULE:FREQ=SOMETIMES
+END:VEVENT";
+        let f = parse(&cal(body), None);
+        let x = expand_away_feed(
+            &f,
+            Chicago,
+            at("2026-12-21 00:00"),
+            at("2026-12-22 00:00"),
+            &["nate pto".into()],
+            1,
+        );
+        assert_eq!(x.bad_rules, 0);
+        assert_eq!(x.events.len(), 1);
+        assert_eq!(x.events[0].uid, "away-1:match-1");
+    }
+
+    #[test]
+    fn shrink_feed_prunes_old_singles_and_clears_inactive_attendees() {
+        let body = "\
+BEGIN:VEVENT
+UID:ancient
+SUMMARY:Ancient
+ORGANIZER:mailto:a@example.com
+ATTENDEE:mailto:b@example.com
+DTSTART:20200101T150000Z
+DTEND:20200101T160000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:future
+SUMMARY:Future
+ORGANIZER:mailto:a@example.com
+ATTENDEE:mailto:b@example.com
+DTSTART:20270301T150000Z
+DTEND:20270301T160000Z
+END:VEVENT
+BEGIN:VEVENT
+UID:series
+SUMMARY:Series
+ORGANIZER:mailto:lead@example.com
+ATTENDEE:mailto:b@example.com
+DTSTART:20250101T150000Z
+DTEND:20250101T160000Z
+RRULE:FREQ=WEEKLY
+END:VEVENT
+BEGIN:VEVENT
+UID:series
+SUMMARY:Series (updated)
+RECURRENCE-ID;RANGE=THISANDFUTURE:20260101T150000Z
+ORGANIZER:mailto:newlead@example.com
+ATTENDEE:mailto:c@example.com
+DTSTART:20260101T153000Z
+DTEND:20260101T163000Z
+END:VEVENT";
+        let mut f = parse(&cal(body), None);
+        let active: HashSet<String> = ["series".to_string()].into_iter().collect();
+        let from = at("2026-11-09 00:00");
+        let to = at("2026-11-25 00:00");
+        shrink_feed(&mut f, &active, Chicago, from, to, from - 410 * 86400);
+        assert!(!f.events.iter().any(|e| e.uid == "ancient"));
+        let future = f.events.iter().find(|e| e.uid == "future").unwrap();
+        assert!(future.organizer.is_none() && future.attendees.is_empty());
+        let series = f
+            .events
+            .iter()
+            .find(|e| e.uid == "series" && e.recurrence_id.is_none())
+            .unwrap();
+        assert!(series.organizer.is_some() && series.attendees.len() == 1);
+        let taf = f
+            .events
+            .iter()
+            .find(|e| e.uid == "series" && e.this_and_future)
+            .unwrap();
+        assert_eq!(
+            taf.organizer.as_ref().map(|a| a.email.as_str()),
+            Some("newlead@example.com")
+        );
+        assert_eq!(taf.attendees.len(), 1);
     }
 }

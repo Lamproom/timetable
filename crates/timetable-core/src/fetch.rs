@@ -252,8 +252,26 @@ impl std::fmt::Display for FetchError {
     }
 }
 
-/// Downloads a feed.
-pub fn download(url: &str, timeout: Duration) -> std::result::Result<String, FetchError> {
+/// Conditional GET validators remembered per feed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+/// Result of reading a calendar feed with optional conditional GET headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    Modified {
+        text: String,
+        validators: Validators,
+    },
+    NotModified {
+        validators: Validators,
+    },
+}
+
+fn build_agent(timeout: Duration) -> ureq::Agent {
     let builder = ureq::Agent::config_builder();
     #[cfg(target_os = "macos")]
     let builder = builder.tls_config(
@@ -262,42 +280,148 @@ pub fn download(url: &str, timeout: Duration) -> std::result::Result<String, Fet
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build(),
     );
-    let agent: ureq::Agent = builder
+    builder
+        .http_status_as_error(false)
         .timeout_global(Some(timeout))
         .user_agent(concat!("timetable/", env!("CARGO_PKG_VERSION")))
         .build()
-        .into();
-    let fail = |message: String, auth: bool| FetchError { message, auth };
-    let mut resp = match agent.get(url).call() {
-        Ok(r) => r,
-        Err(ureq::Error::StatusCode(code)) => {
+        .into()
+}
+
+fn header_str(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Reusable HTTP client keeping one `ureq::Agent` across fetches.
+pub struct Client {
+    agent: ureq::Agent,
+    timeout: Duration,
+}
+
+impl Client {
+    pub fn new(timeout: Duration) -> Client {
+        Client {
+            agent: build_agent(timeout),
+            timeout,
+        }
+    }
+
+    fn agent_for(&mut self, timeout: Duration) -> &ureq::Agent {
+        if self.timeout != timeout {
+            self.agent = build_agent(timeout);
+            self.timeout = timeout;
+        }
+        &self.agent
+    }
+
+    /// Downloads a feed, sending `If-None-Match` / `If-Modified-Since` when
+    /// `validators` are provided.
+    pub fn download(
+        &mut self,
+        url: &str,
+        timeout: Duration,
+        validators: Option<&Validators>,
+    ) -> std::result::Result<Fetched, FetchError> {
+        let agent = self.agent_for(timeout);
+        let fail = |message: String, auth: bool| FetchError { message, auth };
+        let mut req = agent.get(url);
+        if let Some(v) = validators {
+            if let Some(etag) = v.etag.as_deref().filter(|s| !s.is_empty()) {
+                req = req.header("If-None-Match", etag);
+            }
+            if let Some(lm) = v.last_modified.as_deref().filter(|s| !s.is_empty()) {
+                req = req.header("If-Modified-Since", lm);
+            }
+        }
+        let mut resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Timeout(_)) => {
+                return Err(fail(
+                    format!("no answer within {} s", timeout.as_secs()),
+                    false,
+                ))
+            }
+            Err(e) => return Err(fail(redact(&e.to_string(), url), false)),
+        };
+        let code = resp.status().as_u16();
+        if code == 304 {
+            let next = Validators {
+                etag: header_str(&resp, "etag").or_else(|| validators.and_then(|v| v.etag.clone())),
+                last_modified: header_str(&resp, "last-modified")
+                    .or_else(|| validators.and_then(|v| v.last_modified.clone())),
+            };
+            return Ok(Fetched::NotModified { validators: next });
+        }
+        if !(200..300).contains(&code) {
             return Err(fail(
                 format!("the calendar answered HTTP {code}"),
                 matches!(code, 401 | 403 | 404 | 410),
-            ))
+            ));
         }
-        Err(ureq::Error::Timeout(_)) => {
-            return Err(fail(
-                format!("no answer within {} s", timeout.as_secs()),
-                false,
-            ))
+        let next = Validators {
+            etag: header_str(&resp, "etag"),
+            last_modified: header_str(&resp, "last-modified"),
+        };
+        let body = resp.body_mut().with_config().limit(MAX_BYTES).reader();
+        let bytes = capped(body).map_err(|e| {
+            let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+                || matches!(
+                    e.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()),
+                    Some(ureq::Error::Timeout(_))
+                );
+            if timed_out {
+                fail(format!("no answer within {} s", timeout.as_secs()), false)
+            } else {
+                fail(redact(&e.to_string(), url), false)
+            }
+        })?;
+        let text = crate::ical::decode(bytes).map_err(|e| fail(e, false))?;
+        Ok(Fetched::Modified {
+            text,
+            validators: next,
+        })
+    }
+
+    /// Reads a feed from wherever it is: the whole calendar, `NotModified`, or
+    /// why not.
+    pub fn read(
+        &mut self,
+        loc: &Location,
+        timeout: Duration,
+        validators: Option<&Validators>,
+    ) -> std::result::Result<Fetched, FetchError> {
+        match loc {
+            Location::File(p) => std::fs::File::open(p)
+                .and_then(capped)
+                .map_err(|e| e.to_string())
+                .and_then(crate::ical::decode)
+                .map(|text| Fetched::Modified {
+                    text,
+                    validators: Validators::default(),
+                })
+                .map_err(|e| FetchError {
+                    message: hide_addresses(&format!("{}: {e}", p.display())),
+                    auth: false,
+                }),
+            Location::Url(u) => self.download(u, timeout, validators),
         }
-        Err(e) => return Err(fail(redact(&e.to_string(), url), false)),
-    };
-    let body = resp.body_mut().with_config().limit(MAX_BYTES).reader();
-    let bytes = capped(body).map_err(|e| {
-        let timed_out = e.kind() == std::io::ErrorKind::TimedOut
-            || matches!(
-                e.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()),
-                Some(ureq::Error::Timeout(_))
-            );
-        if timed_out {
-            fail(format!("no answer within {} s", timeout.as_secs()), false)
-        } else {
-            fail(redact(&e.to_string(), url), false)
-        }
-    })?;
-    crate::ical::decode(&bytes).map_err(|e| fail(e, false))
+    }
+}
+
+/// Downloads a feed.
+pub fn download(url: &str, timeout: Duration) -> std::result::Result<String, FetchError> {
+    match Client::new(timeout).download(url, timeout, None)? {
+        Fetched::Modified { text, .. } => Ok(text),
+        Fetched::NotModified { .. } => Err(FetchError {
+            message: "the calendar answered HTTP 304".into(),
+            auth: false,
+        }),
+    }
 }
 
 /// Reads at most [`MAX_BYTES`], counted after decompression: a small gzip
@@ -316,16 +440,12 @@ fn capped(r: impl Read) -> std::io::Result<Vec<u8>> {
 
 /// Reads a feed from wherever it is: the whole calendar, or why not.
 pub fn read(loc: &Location, timeout: Duration) -> std::result::Result<String, FetchError> {
-    match loc {
-        Location::File(p) => std::fs::File::open(p)
-            .and_then(capped)
-            .map_err(|e| e.to_string())
-            .and_then(|b| crate::ical::decode(&b))
-            .map_err(|e| FetchError {
-                message: hide_addresses(&format!("{}: {e}", p.display())),
-                auth: false,
-            }),
-        Location::Url(u) => download(u, timeout),
+    match Client::new(timeout).read(loc, timeout, None)? {
+        Fetched::Modified { text, .. } => Ok(text),
+        Fetched::NotModified { .. } => Err(FetchError {
+            message: "the calendar answered HTTP 304".into(),
+            auth: false,
+        }),
     }
 }
 
@@ -472,6 +592,67 @@ mod tests {
     fn the_size_is_capped_after_decoding() {
         assert!(capped(std::io::repeat(b'x')).is_err());
         assert_eq!(capped(&b"abc"[..]).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn client_handles_conditional_get_304() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_headers = vec![];
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    req_headers.push(line.to_ascii_lowercase());
+                }
+                seen.push(req_headers);
+                if step == 0 {
+                    let body = "BEGIN:VCALENDAR\nEND:VCALENDAR\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nLast-Modified: Tue, 10 Nov 2026 12:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let resp = "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+            seen
+        });
+        let mut client = Client::new(Duration::from_secs(5));
+        let url = format!("http://{addr}/cal.ics");
+        let first = client.download(&url, Duration::from_secs(5), None).unwrap();
+        let validators = match first {
+            Fetched::Modified { text, validators } => {
+                assert_eq!(text, "BEGIN:VCALENDAR\nEND:VCALENDAR\n");
+                assert_eq!(validators.etag.as_deref(), Some("\"v1\""));
+                assert_eq!(
+                    validators.last_modified.as_deref(),
+                    Some("Tue, 10 Nov 2026 12:00:00 GMT")
+                );
+                validators
+            }
+            other => panic!("expected Modified, got {other:?}"),
+        };
+        let second = client
+            .download(&url, Duration::from_secs(5), Some(&validators))
+            .unwrap();
+        assert_eq!(second, Fetched::NotModified { validators });
+        let seen = server.join().unwrap();
+        assert!(seen[1]
+            .iter()
+            .any(|h| h.starts_with("if-none-match: \"v1\"")));
+        assert!(seen[1]
+            .iter()
+            .any(|h| h.starts_with("if-modified-since: tue, 10 nov 2026 12:00:00 gmt")));
     }
 
     #[cfg(windows)]

@@ -234,6 +234,7 @@ fn ensure_daemon() -> Result<()> {
     }
     let exe = exe()?;
     let log = paths::daemon_log();
+    paths::rotate_log(&log, paths::MAX_LOG_BYTES);
     let out = paths::open_log(&log)?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
@@ -244,16 +245,25 @@ fn ensure_daemon() -> Result<()> {
     // it.
     timetable_core::sys::detach(&mut cmd);
     let mut child = cmd.spawn()?;
+    let mut exited = false;
     for _ in 0..60 {
         std::thread::sleep(Duration::from_millis(50));
         if timetable_core::transport::daemon_alive() {
-            std::thread::spawn(move || child.wait());
+            if !exited {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
             return Ok(());
         }
         // Lost the race to the other bar's daemon: it answers shortly.
-        if let Ok(Some(_)) = child.try_wait() {
-            continue;
+        if !exited && matches!(child.try_wait(), Ok(Some(_))) {
+            exited = true;
         }
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     Err(anyhow!("the daemon did not start; see {}", log.display()))
 }

@@ -8,6 +8,20 @@ use chrono::NaiveTime;
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+use std::borrow::Cow;
+
+#[derive(Debug, Clone, Default)]
+struct ZoneCache {
+    local: Option<Tz>,
+    zones: Option<Vec<(Tz, String)>>,
+}
+
+impl PartialEq for ZoneCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -20,6 +34,8 @@ pub struct Config {
     pub day: DayConfig,
     pub drawer: DrawerConfig,
     pub theme: ThemeConfig,
+    #[serde(skip)]
+    zone_cache: ZoneCache,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -355,9 +371,40 @@ fn hhmm(s: &str) -> Option<NaiveTime> {
     NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
 }
 
+fn resolve_local_zone(zone: &str) -> Tz {
+    zone.parse()
+        .ok()
+        .or_else(system_zone)
+        .unwrap_or(chrono_tz::UTC)
+}
+
+fn resolve_zones(zones: &[Zone]) -> Vec<(Tz, String)> {
+    zones
+        .iter()
+        .filter_map(|z| {
+            let tz: Tz = z.zone.parse().ok()?;
+            let label = if z.label.trim().is_empty() {
+                z.zone
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&z.zone)
+                    .replace('_', " ")
+            } else {
+                z.label.clone()
+            };
+            Some((tz, label))
+        })
+        .collect()
+}
+
 impl Config {
+    fn cache_zones(&mut self) {
+        self.zone_cache.local = Some(resolve_local_zone(&self.clock.zone));
+        self.zone_cache.zones = Some(resolve_zones(&self.clock.zones));
+    }
+
     pub fn parse(text: &str) -> Result<Config, String> {
-        let c: Config = toml::from_str(text).map_err(|e| {
+        let mut c: Config = toml::from_str(text).map_err(|e| {
             // Never the error's own text: it quotes the line, and the line
             // may hold the calendar's address.
             let line = e
@@ -368,6 +415,7 @@ impl Config {
             hide_addresses(&format!("{line}{}", e.message().trim().replace('\n', " ")))
         })?;
         c.check().map_err(|e| hide_addresses(&e))?;
+        c.cache_zones();
         Ok(c)
     }
 
@@ -471,7 +519,11 @@ impl Config {
     pub fn load() -> (Config, Option<String>) {
         match Config::read() {
             Ok(c) => (c, None),
-            Err(e) => (Config::default(), Some(e)),
+            Err(e) => {
+                let mut c = Config::default();
+                c.cache_zones();
+                (c, Some(e))
+            }
         }
     }
 
@@ -484,19 +536,20 @@ impl Config {
                 Ok(text) => Config::parse(text.trim_start_matches('\u{feff}')).map_err(why),
                 Err(_) => Err(why("not UTF-8 text".into())),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut c = Config::default();
+                c.cache_zones();
+                Ok(c)
+            }
             Err(e) => Err(why(e.to_string())),
         }
     }
 
     /// The zone times are shown in.
     pub fn local_zone(&self) -> Tz {
-        self.clock
-            .zone
-            .parse()
-            .ok()
-            .or_else(system_zone)
-            .unwrap_or(chrono_tz::UTC)
+        self.zone_cache
+            .local
+            .unwrap_or_else(|| resolve_local_zone(&self.clock.zone))
     }
 
     /// The day strip's start and end.
@@ -508,24 +561,11 @@ impl Config {
     }
 
     /// The zones with labels filled in.
-    pub fn zones(&self) -> Vec<(Tz, String)> {
-        self.clock
-            .zones
-            .iter()
-            .filter_map(|z| {
-                let tz: Tz = z.zone.parse().ok()?;
-                let label = if z.label.trim().is_empty() {
-                    z.zone
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&z.zone)
-                        .replace('_', " ")
-                } else {
-                    z.label.clone()
-                };
-                Some((tz, label))
-            })
-            .collect()
+    pub fn zones(&self) -> Cow<'_, [(Tz, String)]> {
+        match self.zone_cache.zones.as_deref() {
+            Some(z) => Cow::Borrowed(z),
+            None => Cow::Owned(resolve_zones(&self.clock.zones)),
+        }
     }
 
     /// The first day of a week in the month view.
@@ -565,8 +605,8 @@ mod tests {
         assert!(c.has_calendar());
         assert_eq!(c.calendar.refresh, 5);
         assert_eq!(
-            c.zones(),
-            vec![(chrono_tz::Asia::Tokyo, "Tokyo".to_string())]
+            c.zones().as_ref(),
+            &[(chrono_tz::Asia::Tokyo, "Tokyo".to_string())]
         );
         assert_eq!(c.reminders.minutes, vec![10]);
         assert_eq!(c.focus.lead, 2);

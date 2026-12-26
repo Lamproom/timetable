@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 # gtk4 0.11 needs it.
 rust-version = "1.92"
@@ -13,7 +13,7 @@ authors = ["Nathaniel Inman"]
 
 [workspace.dependencies]
 # Shared with the other waybar apps; bump the tag to take a change.
-bar-anchor = { git = "https://github.com/Lamproom/bar-anchor", tag = "v0.7.0" }
+bar-anchor = { git = "https://github.com/Lamproom/bar-anchor", tag = "v0.8.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"

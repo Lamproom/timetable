@@ -543,19 +543,22 @@ pub fn due_reminders(
         return vec![];
     }
     let mut out = vec![];
-    for e in events
-        .iter()
-        .filter(|e| e.meeting() && !joined.contains(&e.key()))
-    {
+    for e in events.iter().filter(|e| e.meeting()) {
         for &m in minutes {
             let at = e.start - m * 60;
-            let key = format!("{}#{m}", e.key());
-            if now >= at && now < at + 90 && !sent.contains(&key) {
-                out.push(Reminder {
-                    key,
-                    event: e.clone(),
-                    minutes: m,
-                });
+            if now >= at && now < at + 90 {
+                let ekey = e.key();
+                if !joined.is_empty() && joined.contains(&ekey) {
+                    break;
+                }
+                let key = format!("{ekey}#{m}");
+                if !sent.contains(&key) {
+                    out.push(Reminder {
+                        key,
+                        event: e.clone(),
+                        minutes: m,
+                    });
+                }
             }
         }
     }
@@ -668,6 +671,23 @@ mod tests {
             Quiet::Auto
         )
         .is_empty());
+    }
+
+    #[test]
+    fn due_reminders_respects_ninety_second_window() {
+        let d = day();
+        let target = at("12:55");
+        let sent = HashSet::new();
+        assert!(due_reminders(&d, target - 1, &[5], &sent, &[], Quiet::Auto).is_empty());
+        assert_eq!(
+            due_reminders(&d, target, &[5], &sent, &[], Quiet::Auto).len(),
+            1
+        );
+        assert_eq!(
+            due_reminders(&d, target + 89, &[5], &sent, &[], Quiet::Auto).len(),
+            1
+        );
+        assert!(due_reminders(&d, target + 90, &[5], &sent, &[], Quiet::Auto).is_empty());
     }
 
     #[test]

@@ -171,6 +171,28 @@ pub fn daemon_log() -> PathBuf {
     state_dir().join("daemon.log")
 }
 
+/// Rotate the daemon log when it grows past this size.
+pub const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+/// Rotates `path` to `<path>.old` (truncating as a fallback) when it exceeds
+/// `max_bytes`.
+pub fn rotate_log(path: &std::path::Path, max_bytes: u64) {
+    if !std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+        return;
+    }
+    let mut old = path.as_os_str().to_os_string();
+    old.push(".old");
+    let old = std::path::PathBuf::from(old);
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(&old);
+    if std::fs::rename(path, &old).is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path);
+    }
+}
+
 /// Opens a log to append to, readable by the user only.
 pub fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {

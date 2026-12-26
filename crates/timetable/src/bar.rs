@@ -203,14 +203,21 @@ pub fn zones_line(cfg: &Config, now: i64) -> String {
 
 /// Where the calendar stands, for the tooltip, the drawer and status.
 pub fn freshness(s: &Snapshot, cfg: &Config, now: i64) -> String {
+    freshness_at(s, cfg, now, now)
+}
+
+fn freshness_at(s: &Snapshot, cfg: &Config, now: i64, age_now: i64) -> String {
     match (s.source, s.fetched_at, &s.error) {
         (Source::None, _, _) => "no calendar configured".into(),
         (_, None, Some(e)) => format!("calendar unreachable: {e}"),
         (_, None, None) => "reading the calendar".into(),
         (_, Some(f), Some(e)) if stale(s, cfg, now) || s.cached => {
-            format!("refreshed {} \u{b7} now failing: {e}", ago(now - f as i64))
+            format!(
+                "refreshed {} \u{b7} now failing: {e}",
+                ago(age_now - f as i64)
+            )
         }
-        (_, Some(f), _) => format!("refreshed {}", ago(now - f as i64)),
+        (_, Some(f), _) => format!("refreshed {}", ago(age_now - f as i64)),
     }
 }
 
@@ -261,7 +268,7 @@ pub fn tooltip(s: &Snapshot, cfg: &Config, now: i64) -> String {
     }
     out.push(String::new());
     out.push(zones_line(cfg, now));
-    out.push(freshness(s, cfg, now));
+    out.push(freshness_at(s, cfg, now, now.div_euclid(60) * 60));
     if !s.warnings.is_empty() {
         out.push("Not everything could be read; see `timetable doctor`".into());
     }
@@ -444,6 +451,12 @@ mod tests {
         assert!(t.starts_with("Tue Nov 10 · 2 left today\n  13:00    Standup & sync · Google Meet\n  14:00    Sprint review"));
         assert!(t.contains("Chicago 12:53 CST · EET 20:53 · GMT 18:53"));
         assert!(t.ends_with("refreshed 5 min ago"));
+        // Mid-minute timestamps stay aligned to clock minute boundaries.
+        let mut s = snap();
+        s.fetched_at = Some((at("12:50") + 15) as f64);
+        assert!(tooltip(&s, &c, at("12:51") + 14).ends_with("refreshed just now"));
+        assert!(tooltip(&s, &c, at("12:51") + 59).ends_with("refreshed just now"));
+        assert!(tooltip(&s, &c, at("12:52")).ends_with("refreshed 1 min ago"));
     }
 
     #[test]

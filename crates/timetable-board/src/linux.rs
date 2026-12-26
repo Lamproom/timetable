@@ -22,10 +22,13 @@ pub fn main() -> glib::ExitCode {
             eprintln!("timetable-board: this compositor does not support wlr-layer-shell");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
-        // One drawer open at a time across the apps: another app's drawer
-        // opening closes this one.
-        let drawers = boot::join_drawers("timetable", &tx, || Msg::OtherDrawerOpened);
         let drawer = Drawer::new(app, tx.clone());
+        // One drawer open at a time across the apps: another app's drawer
+        // opening closes this one; ignored while closed so the main loop stays asleep.
+        let drawers = boot::join_drawers_when("timetable", drawer.open_flag(), &tx, || {
+            Msg::OtherDrawerOpened
+        });
+        drawer.enable_idle_exit(app, std::time::Duration::from_secs(600), || true);
         {
             let (drawer, app) = (drawer.clone(), app.clone());
             boot::on_terminate(move || drawer.quit(&app));

@@ -68,7 +68,9 @@ pub enum Request {
     Hide,
     /// Events from `from` to `to` (Unix seconds, at most 100 days apart),
     /// expanded from the last read of the calendar: the month view pages
-    /// beyond the agenda's window with it.
+    /// beyond the agenda's window with it. Non-recurring events older than
+    /// ~410 days are pruned and out-of-window events omit `organizer` and
+    /// `attendees`.
     Range {
         from: i64,
         to: i64,
@@ -192,7 +194,6 @@ pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
 
 /// Sends one request and reads one reply.
 pub fn request(req: &Request) -> Result<Reply> {
-    crate::transport::connect()?;
     request_within(req, Duration::from_secs(5))
 }
 

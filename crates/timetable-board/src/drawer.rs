@@ -360,6 +360,52 @@ fn nav_box(buttons: &[&gtk::Button]) -> gtk::Box {
 /// What a button does.
 type Action = Box<dyn Fn(&Rc<Drawer>)>;
 
+fn set_class(w: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+    if on {
+        if !w.has_css_class(class) {
+            w.add_css_class(class);
+        }
+    } else if w.has_css_class(class) {
+        w.remove_css_class(class);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DaySig {
+    view: View,
+    offset: i64,
+    minute: i64,
+    today: NaiveDate,
+    snap_rev: u64,
+    range_rev: u64,
+    focus: Option<Focus>,
+    quiet: Quiet,
+    google: bool,
+    connected: bool,
+    ws: Weekday,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MonthSig {
+    year: i32,
+    month: u32,
+    today: NaiveDate,
+    minute: i64,
+    snap_rev: u64,
+    range_rev: u64,
+    ws: Weekday,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MiniSig {
+    year: i32,
+    month: u32,
+    today: NaiveDate,
+    snap_rev: u64,
+    range_rev: u64,
+    ws: Weekday,
+}
+
 struct ZoneTile {
     tz: Tz,
     meta: gtk::Label,
@@ -396,7 +442,7 @@ pub struct Drawer {
 
     zones: gtk::Box,
     tiles: RefCell<Vec<ZoneTile>>,
-    zones_sig: RefCell<String>,
+    zones_sig: RefCell<Vec<(Tz, String)>>,
 
     next_card: gtk::Box,
     next_head: gtk::Label,
@@ -432,7 +478,7 @@ pub struct Drawer {
     hours: Canvas,
     lanes: Canvas,
     rows: gtk::Box,
-    day_sig: RefCell<String>,
+    day_sig: RefCell<Option<DaySig>>,
 
     focus_card: gtk::Box,
     focus_aside: gtk::Label,
@@ -447,13 +493,17 @@ pub struct Drawer {
     month_today: gtk::Button,
     dow: gtk::Box,
     weeks: gtk::Box,
-    month_sig: RefCell<String>,
+    month_sig: RefCell<Option<MonthSig>>,
+    month_cells: RefCell<Vec<(NaiveDate, gtk::Box)>>,
+    month_cur: Cell<Option<NaiveDate>>,
 
     mini: gtk::Box,
     mini_name: gtk::Label,
     mini_today: gtk::Button,
     mini_grid: gtk::Grid,
-    mini_sig: RefCell<String>,
+    mini_sig: RefCell<Option<MiniSig>>,
+    mini_cells: RefCell<Vec<(NaiveDate, gtk::Box)>>,
+    mini_cur: Cell<Option<NaiveDate>>,
     /// Navigation buttons and the steps they take: days, then months.
     steps: Vec<(gtk::Button, i64, i32)>,
 
@@ -461,6 +511,11 @@ pub struct Drawer {
     /// Both are dropped when the calendar is read again.
     ranges: RefCell<RangeCache>,
     ranges_for: Cell<Option<f64>>,
+    snap_rev: Cell<u64>,
+    range_rev: Cell<u64>,
+    render_dirty: Cell<bool>,
+    last_minute: Cell<i64>,
+    last_focus_active: Cell<bool>,
 }
 
 impl Drawer {
@@ -766,7 +821,7 @@ impl Drawer {
             notice,
             zones,
             tiles: RefCell::new(vec![]),
-            zones_sig: RefCell::new(String::new()),
+            zones_sig: RefCell::new(vec![]),
             next_card,
             next_head,
             next_kind,
@@ -795,7 +850,7 @@ impl Drawer {
             hours,
             lanes,
             rows,
-            day_sig: RefCell::new(String::new()),
+            day_sig: RefCell::new(None),
             focus_card,
             focus_aside,
             focus_count,
@@ -808,20 +863,45 @@ impl Drawer {
             month_today,
             dow,
             weeks,
-            month_sig: RefCell::new(String::new()),
+            month_sig: RefCell::new(None),
+            month_cells: RefCell::new(vec![]),
+            month_cur: Cell::new(None),
             mini,
             mini_name,
             mini_today,
             mini_grid,
-            mini_sig: RefCell::new(String::new()),
+            mini_sig: RefCell::new(None),
+            mini_cells: RefCell::new(vec![]),
+            mini_cur: Cell::new(None),
             steps,
             ranges: RefCell::new(RangeCache::default()),
             ranges_for: Cell::new(None),
+            snap_rev: Cell::new(0),
+            range_rev: Cell::new(0),
+            render_dirty: Cell::new(true),
+            last_minute: Cell::new(-1),
+            last_focus_active: Cell::new(false),
         });
         *d.me.borrow_mut() = Rc::downgrade(&d);
         d.apply_view();
         d.connect();
         d
+    }
+
+    /// Shared open flag for background listeners (`boot::join_drawers_when`).
+    pub fn open_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.shell.open_flag()
+    }
+
+    /// Exits `app` after staying hidden past `default_timeout` (or the suite
+    /// config's `idle_exit_secs`).
+    pub fn enable_idle_exit(
+        &self,
+        app: &gtk::Application,
+        default_timeout: Duration,
+        can_exit: impl Fn() -> bool + 'static,
+    ) {
+        self.shell.enable_idle_exit(app, default_timeout, can_exit);
     }
 
     /// Puts the parts where the current mode and view want them.
@@ -874,13 +954,15 @@ impl Drawer {
         self.view_btn.set_tooltip_text(Some(tip));
         self.tabs.select(mode);
         self.scroll.vadjustment().set_value(0.0);
-        self.clear_sigs();
+        *self.day_sig.borrow_mut() = None;
+        self.render_dirty.set(true);
     }
 
     fn clear_sigs(&self) {
-        self.day_sig.borrow_mut().clear();
-        self.month_sig.borrow_mut().clear();
-        self.mini_sig.borrow_mut().clear();
+        *self.day_sig.borrow_mut() = None;
+        *self.month_sig.borrow_mut() = None;
+        *self.mini_sig.borrow_mut() = None;
+        self.render_dirty.set(true);
     }
 
     fn today_date(&self) -> NaiveDate {
@@ -906,7 +988,8 @@ impl Drawer {
         }
         self.offset.set(to);
         self.scroll.vadjustment().set_value(0.0);
-        self.clear_sigs();
+        *self.day_sig.borrow_mut() = None;
+        self.render_dirty.set(true);
         if self.shell.is_open() {
             self.render();
         }
@@ -1023,6 +1106,7 @@ impl Drawer {
     /// changed.
     fn drop_ranges(&self) {
         self.ranges.borrow_mut().clear();
+        self.range_rev.set(self.range_rev.get().wrapping_add(1));
     }
 
     fn toggle_view(&self) {
@@ -1045,7 +1129,8 @@ impl Drawer {
                 d.picker_open.set(false);
                 d.quiet_picker.set_visible(false);
                 d.scroll.vadjustment().set_value(0.0);
-                d.clear_sigs();
+                *d.day_sig.borrow_mut() = None;
+                d.render_dirty.set(true);
             }
         });
         // The daemon hears whether the drawer is open, again after it
@@ -1180,6 +1265,7 @@ impl Drawer {
         let next = !self.picker_open.get();
         self.picker_open.set(next);
         self.quiet_picker.set_visible(next);
+        self.render_dirty.set(true);
         if self.shell.is_open() {
             self.render();
         }
@@ -1205,6 +1291,7 @@ impl Drawer {
             self.set_geometry(None);
         }
         bar_anchor::look::set_font(self.cfg.borrow().theme.font.as_deref());
+        self.snap_rev.set(self.snap_rev.get().wrapping_add(1));
         self.drop_ranges();
         self.zones_sig.borrow_mut().clear();
         self.clear_sigs();
@@ -1220,8 +1307,10 @@ impl Drawer {
             Msg::Link(Link::Up) => self.shell.reconnected(),
             Msg::Link(Link::Down) => {
                 if self.connected.replace(false) {
+                    self.snap_rev.set(self.snap_rev.get().wrapping_add(1));
                     self.drop_ranges();
-                    self.clear_sigs();
+                    *self.day_sig.borrow_mut() = None;
+                    self.render_dirty.set(true);
                     if self.shell.is_open() {
                         self.render();
                     }
@@ -1236,11 +1325,13 @@ impl Drawer {
             }
             Msg::Link(Link::Event(BoardEvent::Snapshot { snapshot })) => {
                 self.connected.set(true);
+                self.snap_rev.set(self.snap_rev.get().wrapping_add(1));
                 if self.ranges_for.replace(snapshot.fetched_at) != snapshot.fetched_at {
                     self.drop_ranges();
                 }
                 *self.snap.borrow_mut() = Some(*snapshot);
-                self.clear_sigs();
+                *self.day_sig.borrow_mut() = None;
+                self.render_dirty.set(true);
                 if self.shell.is_open() {
                     self.render();
                 }
@@ -1260,7 +1351,9 @@ impl Drawer {
             }
             Msg::Range { span, events } => {
                 self.ranges.borrow_mut().answer(span, events);
-                self.clear_sigs();
+                self.range_rev.set(self.range_rev.get().wrapping_add(1));
+                *self.day_sig.borrow_mut() = None;
+                self.render_dirty.set(true);
                 if self.shell.is_open() {
                     self.render();
                 }
@@ -1348,6 +1441,7 @@ impl Drawer {
             if self.mode.replace(want) != want {
                 self.apply_view();
             }
+            self.render_dirty.set(true);
             self.render();
         });
     }
@@ -1426,6 +1520,23 @@ impl Drawer {
         let cfg = self.cfg.borrow();
         let zone = cfg.local_zone();
         let now = timetable_core::now_secs();
+        let minute = now / 60;
+        let focus_active = snap
+            .as_ref()
+            .and_then(|s| s.focus)
+            .is_some_and(|f| f.running(now));
+        let focus_flipped = self.last_focus_active.replace(focus_active) != focus_active;
+        let dirty = self.render_dirty.replace(false);
+        let minute_changed = self.last_minute.replace(minute) != minute;
+        if !dirty && !minute_changed && !focus_flipped {
+            if focus_active && self.mode.get() == OpenView::Day {
+                if let Some(s) = snap.as_ref() {
+                    self.focus_count
+                        .set_label(&countdown(s.focus.map_or(0, |f| f.end - now)));
+                }
+            }
+            return;
+        }
         self.render_zones(&cfg, zone, now);
         let Some(s) = snap.as_ref() else {
             self.header.set_sub("waiting for the daemon");
@@ -1528,19 +1639,18 @@ impl Drawer {
         self.header.set_tone(tone, &chip);
         // Own time is go, softer.
         for w in [&self.header.lamp, &self.header.chip] {
-            if st.state == State::Own {
-                w.add_css_class("own");
-            } else {
-                w.remove_css_class("own");
-            }
+            set_class(w, "own", st.state == State::Own);
         }
-        self.quiet_btn.remove_css_class("away-on");
-        self.quiet_btn.remove_css_class("quiet-on");
-        match &qnow {
-            Some(QuietReason::Away(_)) => self.quiet_btn.add_css_class("away-on"),
-            Some(QuietReason::Manual { .. }) => self.quiet_btn.add_css_class("quiet-on"),
-            None => {}
-        }
+        set_class(
+            &self.quiet_btn,
+            "away-on",
+            matches!(&qnow, Some(QuietReason::Away(_))),
+        );
+        set_class(
+            &self.quiet_btn,
+            "quiet-on",
+            matches!(&qnow, Some(QuietReason::Manual { .. })),
+        );
         let next_mon = quiet::next_monday(local_date(now, zone));
         self.quiet_mon_btn
             .set_label(&next_mon.format("Until %a %b %-d").to_string());
@@ -1554,11 +1664,10 @@ impl Drawer {
     }
 
     fn render_quiet_banner(&self, s: &Snapshot, qnow: Option<&QuietReason>, zone: Tz, now: i64) {
-        self.quiet_banner.remove_css_class("away");
-        self.quiet_banner.remove_css_class("manual");
         match qnow {
             Some(QuietReason::Away(e)) => {
-                self.quiet_banner.add_css_class("away");
+                set_class(&self.quiet_banner, "away", true);
+                set_class(&self.quiet_banner, "manual", false);
                 let text = if e.all_day {
                     format!(
                         "All day: {} \u{b7} reminders and bar paused",
@@ -1578,7 +1687,8 @@ impl Drawer {
                 self.quiet_banner.set_visible(true);
             }
             Some(QuietReason::Manual { until }) => {
-                self.quiet_banner.add_css_class("manual");
+                set_class(&self.quiet_banner, "away", false);
+                set_class(&self.quiet_banner, "manual", true);
                 let when = until
                     .map(|t| quiet::format_until(t, now, zone))
                     .unwrap_or_else(|| "until turned off".into());
@@ -1594,7 +1704,8 @@ impl Drawer {
             None => {
                 if let Quiet::Override { until } = s.quiet.active(now) {
                     if let Some(e) = agenda::active_away(&s.events, now) {
-                        self.quiet_banner.add_css_class("manual");
+                        set_class(&self.quiet_banner, "away", false);
+                        set_class(&self.quiet_banner, "manual", true);
                         self.quiet_banner_text.set_label(&format!(
                             "Away overridden ({}) \u{b7} active {}",
                             e.title_or_default(),
@@ -1608,6 +1719,8 @@ impl Drawer {
                         return;
                     }
                 }
+                set_class(&self.quiet_banner, "away", false);
+                set_class(&self.quiet_banner, "manual", false);
                 self.quiet_banner.set_visible(false);
             }
         }
@@ -1668,12 +1781,12 @@ impl Drawer {
 
     fn render_zones(&self, cfg: &Config, zone: Tz, now: i64) {
         let zones = cfg.zones();
-        let sig = format!("{zones:?}");
-        if *self.zones_sig.borrow() != sig {
-            *self.zones_sig.borrow_mut() = sig;
+        if self.zones_sig.borrow().as_slice() != zones.as_ref() {
+            *self.zones_sig.borrow_mut() = zones.as_ref().to_vec();
             clear(&self.zones);
             let mut tiles = vec![];
-            for (tz, name) in zones {
+            for (tz, name) in zones.iter() {
+                let tz = *tz;
                 let card = gtk::Box::new(gtk::Orientation::Vertical, 2);
                 card.add_css_class("card");
                 card.add_css_class("zone");
@@ -1732,25 +1845,30 @@ impl Drawer {
             State::Now | State::In | State::Own => ("NOW", st.event.clone()),
             _ => ("NEXT", upcoming.clone()),
         };
-        for c in ["caution", "stop", "own", "quiet", "violet"] {
-            card.remove_css_class(c);
-            self.next_head.remove_css_class(c);
-        }
         if let Some(reason) = agenda::quiet_now(&s.events, now, s.quiet) {
-            card.add_css_class("quiet");
+            set_class(card, "quiet", true);
+            set_class(card, "caution", false);
+            set_class(card, "stop", false);
+            set_class(card, "own", false);
+            set_class(card, "violet", false);
+            set_class(&self.next_head, "quiet", false);
+            set_class(&self.next_head, "caution", false);
+            set_class(&self.next_head, "stop", false);
+            set_class(&self.next_head, "own", false);
             match reason {
                 QuietReason::Away(_) => {
-                    self.next_head.add_css_class("violet");
+                    set_class(&self.next_head, "violet", true);
                     self.next_head.set_label("AWAY");
                 }
                 QuietReason::Manual { .. } => {
+                    set_class(&self.next_head, "violet", false);
                     self.next_head.set_label("QUIET");
                 }
             }
             self.next_kind.set_label("REMINDERS OFF");
             let rem = agenda::remaining_today(&s.events, now, zone);
             let skipped: Vec<&Event> = rem.into_iter().filter(|e| e.meeting()).collect();
-            self.next_title.remove_css_class("editable");
+            set_class(&self.next_title, "editable", false);
             self.next_title.set_cursor_from_name(None);
             self.next_title.set_label(&match skipped.len() {
                 0 => "Nothing else on the calendar".to_string(),
@@ -1775,21 +1893,16 @@ impl Drawer {
             *self.next_event.borrow_mut() = None;
             return;
         }
-        match st.state {
-            State::Soon => {
-                card.add_css_class("caution");
-                self.next_head.add_css_class("caution");
-            }
-            State::Now => {
-                card.add_css_class("stop");
-                self.next_head.add_css_class("stop");
-            }
-            State::Own => {
-                card.add_css_class("own");
-                self.next_head.add_css_class("own");
-            }
-            _ => {}
-        }
+        set_class(card, "quiet", false);
+        set_class(card, "violet", false);
+        set_class(card, "caution", st.state == State::Soon);
+        set_class(card, "stop", st.state == State::Now);
+        set_class(card, "own", st.state == State::Own);
+        set_class(&self.next_head, "quiet", false);
+        set_class(&self.next_head, "violet", false);
+        set_class(&self.next_head, "caution", st.state == State::Soon);
+        set_class(&self.next_head, "stop", st.state == State::Now);
+        set_class(&self.next_head, "own", st.state == State::Own);
         self.next_head.set_label(head);
         let Some(e) = ev else {
             self.next_kind.set_label("");
@@ -1811,13 +1924,12 @@ impl Drawer {
             None => kind,
         });
         self.next_title.set_label(e.title_or_default());
+        set_class(&self.next_title, "editable", s.google);
         if s.google {
-            self.next_title.add_css_class("editable");
             self.next_title.set_cursor_from_name(Some("pointer"));
             self.next_title
                 .set_tooltip_text(Some(&format!("{}\n{EDIT_TIP} (e)", e.title_or_default())));
         } else {
-            self.next_title.remove_css_class("editable");
             self.next_title.set_cursor_from_name(None);
             self.next_title.set_tooltip_text(Some(e.title_or_default()));
         }
@@ -1855,11 +1967,7 @@ impl Drawer {
         self.join_btn.set_visible(has_link);
         self.copy_btn.set_visible(has_link);
         let urgent = matches!(st.state, State::Soon | State::Now);
-        if urgent {
-            self.join_btn.add_css_class("primary");
-        } else {
-            self.join_btn.remove_css_class("primary");
-        }
+        set_class(&self.join_btn, "primary", urgent);
         self.join_btn
             .set_label(&match cfg_workspace(&self.cfg.borrow()) {
                 Some(ws) => format!("Join on workspace {ws}"),
@@ -1880,6 +1988,27 @@ impl Drawer {
     fn render_day(&self, s: &Snapshot, cfg: &Config, zone: Tz, now: i64) {
         let offset = self.offset.get();
         let today = local_date(now, zone);
+        let view = self.view.get();
+        let minute = now / 60;
+        let ws = cfg.week_start();
+        let sig = DaySig {
+            view,
+            offset,
+            minute,
+            today,
+            snap_rev: self.snap_rev.get(),
+            range_rev: self.range_rev.get(),
+            focus: s.focus.filter(|f| f.running(now)),
+            quiet: s.quiet.active(now),
+            google: s.google,
+            connected: self.connected.get(),
+            ws,
+        };
+        if self.day_sig.borrow().as_ref() == Some(&sig) {
+            return;
+        }
+        *self.day_sig.borrow_mut() = Some(sig);
+
         let day = today
             .checked_add_signed(chrono::Duration::days(offset))
             .unwrap_or(today);
@@ -1903,21 +2032,7 @@ impl Drawer {
         let timed: Vec<&Event> = on_day.into_iter().filter(|e| !e.all_day).collect();
         // The configured span, widened to fit the day's events.
         let (s0, s1) = view::day_bounds(day, &timed, cfg, zone);
-        let view = self.view.get();
-        let minute = now / 60;
         let day_quiet = offset == 0 && agenda::quiet_now(&s.events, now, s.quiet).is_some();
-        let sig = format!(
-            "{view:?}|{offset}|{minute}|{s0}|{s1}|{:?}|{:?}|{day_quiet}|{}|{loaded:?}|{}|{}",
-            s.focus,
-            s.quiet,
-            timed.len(),
-            s.google,
-            self.connected.get()
-        );
-        if *self.day_sig.borrow() == sig {
-            return;
-        }
-        *self.day_sig.borrow_mut() = sig;
         self.today_btn
             .parent()
             .inspect(|p| p.set_visible(offset != 0));
@@ -2262,25 +2377,45 @@ impl Drawer {
         let today = local_date(now, zone);
         let cur = self.cursor();
         let ws = cfg.week_start();
+        let first_day = agenda::grid_start(cur, ws);
+        let last_day = first_day
+            .checked_add_days(chrono::Days::new(agenda::GRID_DAYS - 1))
+            .unwrap_or(first_day);
+        let grid_has_today = today >= first_day && today <= last_day;
+        let this_month = (cur.year(), cur.month()) == (today.year(), today.month());
+        let sig = MonthSig {
+            year: cur.year(),
+            month: cur.month(),
+            today,
+            minute: if grid_has_today { now / 60 } else { 0 },
+            snap_rev: self.snap_rev.get(),
+            range_rev: self.range_rev.get(),
+            ws,
+        };
+        if self.month_sig.borrow().as_ref() == Some(&sig) {
+            let prev = self.month_cur.replace(Some(cur));
+            if prev != Some(cur) {
+                self.month_today.set_visible(cur != today);
+                for (day, cell) in self.month_cells.borrow().iter() {
+                    if Some(*day) == prev || *day == cur {
+                        set_class(cell, "sel", *day == cur);
+                    }
+                }
+            }
+            return;
+        }
+
         let days = agenda::month_grid(cur, ws);
         let span = agenda::grid_span(cur, ws, zone);
         let (events, loaded) = self.events_in(s, span, cur);
         let ready = loaded.ready();
-        let sig = format!(
-            "{cur}|{today}|{}|{loaded:?}|{}|{ws:?}",
-            now / 60,
-            events.len()
-        );
-        if *self.month_sig.borrow() == sig {
-            return;
-        }
-        *self.month_sig.borrow_mut() = sig;
+        *self.month_sig.borrow_mut() = Some(sig);
+        self.month_cur.set(Some(cur));
 
         self.month_name
             .set_label(&cur.format("%B %Y").to_string().to_uppercase());
         self.month_today.set_visible(cur != today);
         // Free time left on this month's weekdays, or all of a month ahead.
-        let this_month = (cur.year(), cur.month()) == (today.year(), today.month());
         let ahead = (cur.year(), cur.month()) > (today.year(), today.month());
         let free: i64 = days
             .iter()
@@ -2313,12 +2448,13 @@ impl Drawer {
         }
 
         clear(&self.weeks);
+        let mut cells = Vec::with_capacity(days.len());
         let next = agenda::upcoming(&s.events, now).map(|e| e.key());
         for week in days.chunks(7) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             row.set_homogeneous(true);
             for &day in week {
-                row.append(&self.month_cell(
+                let cell = self.month_cell(
                     &events,
                     ready,
                     day,
@@ -2328,7 +2464,9 @@ impl Drawer {
                     next.as_deref(),
                     cfg,
                     zone,
-                ));
+                );
+                row.append(&cell);
+                cells.push((day, cell));
             }
             let ribbons = Canvas::new();
             ribbons.set_can_target(false);
@@ -2338,6 +2476,7 @@ impl Drawer {
             o.add_overlay(&ribbons);
             self.weeks.append(&o);
         }
+        *self.month_cells.borrow_mut() = cells;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2519,13 +2658,30 @@ impl Drawer {
         let today = local_date(now, zone);
         let cur = self.cursor();
         let ws = cfg.week_start();
-        let days = agenda::month_grid(cur, ws);
-        let (events, loaded) = self.events_in(s, agenda::grid_span(cur, ws, zone), cur);
-        let sig = format!("{cur}|{today}|{loaded:?}|{}|{ws:?}", events.len());
-        if *self.mini_sig.borrow() == sig {
+        let sig = MiniSig {
+            year: cur.year(),
+            month: cur.month(),
+            today,
+            snap_rev: self.snap_rev.get(),
+            range_rev: self.range_rev.get(),
+            ws,
+        };
+        if self.mini_sig.borrow().as_ref() == Some(&sig) {
+            let prev = self.mini_cur.replace(Some(cur));
+            if prev != Some(cur) {
+                self.mini_today.set_visible(cur != today);
+                for (day, cell) in self.mini_cells.borrow().iter() {
+                    if Some(*day) == prev || *day == cur {
+                        set_class(cell, "shown", *day == cur);
+                    }
+                }
+            }
             return;
         }
-        *self.mini_sig.borrow_mut() = sig;
+        let days = agenda::month_grid(cur, ws);
+        let (events, loaded) = self.events_in(s, agenda::grid_span(cur, ws, zone), cur);
+        *self.mini_sig.borrow_mut() = Some(sig);
+        self.mini_cur.set(Some(cur));
         self.mini_name
             .set_label(&cur.format("%B %Y").to_string().to_uppercase());
         self.mini_today.set_visible(cur != today);
@@ -2538,6 +2694,7 @@ impl Drawer {
             h.set_xalign(0.5);
             g.attach(&h, i as i32, 0, 1, 1);
         }
+        let mut cells = Vec::with_capacity(days.len());
         for (i, &day) in days.iter().enumerate() {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
             b.add_css_class("mday");
@@ -2573,7 +2730,9 @@ impl Drawer {
             )));
             self.moves_to(&b, day);
             g.attach(&b, (i % 7) as i32, (i / 7) as i32 + 1, 1, 1);
+            cells.push((day, b));
         }
+        *self.mini_cells.borrow_mut() = cells;
     }
 
     fn render_focus(&self, s: &Snapshot, cfg: &Config, zone: Tz, now: i64) {
@@ -2581,7 +2740,7 @@ impl Drawer {
         card.set_visible(true);
         match s.focus.filter(|f| f.running(now)) {
             Some(f) => {
-                card.add_css_class("focus-on");
+                set_class(card, "focus-on", true);
                 self.focus_aside
                     .set_label(&format!("UNTIL {}", hhmm(f.end, zone)));
                 self.focus_count.set_visible(true);
@@ -2599,12 +2758,12 @@ impl Drawer {
                     None => format!("Started at {}.", hhmm(f.start, zone)),
                 });
                 self.focus_btn.set_label("Stop");
-                self.focus_btn.add_css_class("danger");
+                set_class(&self.focus_btn, "danger", true);
             }
             None => {
-                card.remove_css_class("focus-on");
+                set_class(card, "focus-on", false);
                 self.focus_count.set_visible(false);
-                self.focus_btn.remove_css_class("danger");
+                set_class(&self.focus_btn, "danger", false);
                 self.focus_btn.set_label("Start focus block");
                 match agenda::focus_plan(&s.events, now, s.quiet, cfg, zone) {
                     Ok(p) => {
