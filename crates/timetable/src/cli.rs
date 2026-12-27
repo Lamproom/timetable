@@ -312,7 +312,10 @@ fn open(toggle: bool, args: &Args) -> Result<i32> {
     }
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the clock.
-    let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, args.flag("--center"));
+    let hint = timetable_core::waybar::load_layout()
+        .unwrap_or_default()
+        .hint();
+    let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, args.flag("--center"));
     let view = args.flag("--month").then_some(OpenView::Month);
     ensure_daemon()?;
     send(&if toggle {
@@ -927,13 +930,19 @@ fn doctor() -> Result<i32> {
         );
     }
     if cfg!(target_os = "linux") {
-        match bar_anchor::hypr::socket() {
-            Some(_) => d.check(
+        match bar_anchor::compositor() {
+            Some(name) => d.check(
                 Some(true),
-                "Hyprland IPC",
-                "the drawer opens from the clicked clock; Join switches workspace",
+                "compositor IPC",
+                &format!(
+                    "{name}: the drawer opens from the clicked clock; Join switches workspace"
+                ),
             ),
-            None => d.check(None, "Hyprland IPC", "not found; the drawer opens centered"),
+            None => d.check(
+                None,
+                "compositor IPC",
+                "not found; the drawer opens centered",
+            ),
         }
         let has = on_path("notify-send");
         d.check(

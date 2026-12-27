@@ -14,6 +14,24 @@ pub struct BarLayout {
     pub layer: Option<String>,
 }
 
+impl BarLayout {
+    /// What `bar_anchor` needs to open the drawer from this bar under a
+    /// compositor that cannot say where the cursor is (sway, niri).
+    pub fn hint(&self) -> bar_anchor::BarHint {
+        let edge = match self.position.as_deref() {
+            Some("bottom") => bar_anchor::Edge::Bottom,
+            Some("left") => bar_anchor::Edge::Left,
+            Some("right") => bar_anchor::Edge::Right,
+            _ => bar_anchor::Edge::Top,
+        };
+        bar_anchor::BarHint {
+            edge: Some(edge),
+            size: self.height.map(f64::from),
+            along: None,
+        }
+    }
+}
+
 /// `config.jsonc`, then `config`, as waybar looks for them.
 pub fn config_path() -> Option<PathBuf> {
     let dir = crate::paths::waybar_dir();

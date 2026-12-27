@@ -31,8 +31,8 @@ fn spawn_detached(mut cmd: Command) -> Result<()> {
     Ok(())
 }
 
-/// Switches to `join.workspace` (when Hyprland is there) and opens the
-/// event's link with `join.opener`. Returns what happened, for the CLI.
+/// Switches to `join.workspace` (when a supported compositor answers) and
+/// opens the event's link with `join.opener`. Returns what happened, for the CLI.
 pub fn join(cfg: &Config, e: &Event) -> Result<String> {
     let link = e
         .link
@@ -40,12 +40,21 @@ pub fn join(cfg: &Config, e: &Event) -> Result<String> {
         .ok_or_else(|| anyhow!("{} has no meeting link", e.title_or_default()))?;
     let mut switched = String::new();
     let ws = cfg.join.workspace.trim();
-    if !ws.is_empty() && bar_anchor::hypr::socket().is_some() {
-        let d = dispatch_for(&cfg.join.dispatch, ws);
-        match bar_anchor::hypr::query(&format!("dispatch {d}")) {
-            Ok(r) if r.trim() == "ok" => switched = format!(" on workspace {ws}"),
-            Ok(r) => eprintln!("timetable: workspace switch: {}", r.trim()),
-            Err(e) => eprintln!("timetable: workspace switch: {e:#}"),
+    if !ws.is_empty() {
+        if let Some(kind) = bar_anchor::compositor_kind() {
+            let default_dispatch = timetable_core::config::JoinConfig::default().dispatch;
+            let custom_hypr = kind == bar_anchor::Compositor::Hyprland
+                && !cfg.join.dispatch.trim().is_empty()
+                && cfg.join.dispatch != default_dispatch;
+            let res = if custom_hypr {
+                bar_anchor::hypr::dispatch(&dispatch_for(&cfg.join.dispatch, ws))
+            } else {
+                bar_anchor::switch_workspace(&bar_anchor::WorkspaceRef::parse(ws))
+            };
+            match res {
+                Ok(()) => switched = format!(" on workspace {ws}"),
+                Err(err) => eprintln!("timetable: workspace switch: {err}"),
+            }
         }
     }
     open(cfg, link)?;
