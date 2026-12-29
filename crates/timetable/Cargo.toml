@@ -24,6 +24,10 @@ chrono-tz.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# Reminders as Windows toasts (Linux uses notify-send, macOS osascript).
+# Reminders as Windows toasts (Linux uses D-Bus org.freedesktop.Notifications, macOS osascript).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
+futures-core = "0.3"
+
 [target.'cfg(windows)'.dependencies]
 notify-rust = "4"

@@ -101,12 +101,323 @@ fn opener_command(opener: &str, link: &str) -> Result<Command> {
 /// Called when a notification's button is pressed.
 pub type OnAction = Box<dyn FnOnce() + Send>;
 
-/// A desktop notification through `notify-send`. With `action`, waits on
-/// a helper thread for the button and calls `on_action` when it is
-/// pressed.
-#[cfg(not(any(target_os = "macos", windows)))]
+/// A desktop notification over D-Bus (`org.freedesktop.Notifications`), with
+/// `notify-send` as a fallback when D-Bus is unavailable. With `action`, waits
+/// on a helper thread for the button and calls `on_action` when it is pressed.
+#[cfg(target_os = "linux")]
 pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
-    let (mut cmd, on) = notify_command(summary, body, action);
+    let summary = summary.to_string();
+    let body = timetable_core::text::escape(body);
+    let (action_label, on) = match action {
+        Some((label, f)) => (Some(label.to_string()), Some(f)),
+        None => (None, None),
+    };
+    std::thread::spawn(
+        move || match notify_dbus(&summary, &body, action_label.as_deref(), on) {
+            Ok(()) => {}
+            Err((err, fallback_on)) => {
+                eprintln!("timetable: D-Bus notify failed ({err}); trying notify-send");
+                let (mut cmd, on) =
+                    notify_command(&summary, &body, action_label.as_deref(), fallback_on);
+                match on {
+                    Some(f) => {
+                        if let Ok(out) = cmd.stdout(Stdio::piped()).output() {
+                            if String::from_utf8_lossy(&out.stdout).trim() == "go" {
+                                f();
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = cmd.stdout(Stdio::null()).status();
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+type NotifyDbusArgs<'a> = (
+    &'a str,
+    u32,
+    &'a str,
+    &'a str,
+    &'a str,
+    Vec<&'a str>,
+    std::collections::HashMap<&'a str, zbus::Variant<'a>>,
+    i32,
+);
+
+#[cfg(target_os = "linux")]
+fn notify_dbus_args<'a>(
+    summary: &'a str,
+    escaped_body: &'a str,
+    action_label: Option<&'a str>,
+) -> NotifyDbusArgs<'a> {
+    let actions = match action_label {
+        Some(label) => vec!["go", label],
+        None => Vec::new(),
+    };
+    let mut hints = std::collections::HashMap::new();
+    hints.insert("urgency", zbus::Variant::U8(1));
+    (
+        "Timetable",
+        0u32,
+        "x-office-calendar",
+        summary,
+        escaped_body,
+        actions,
+        hints,
+        -1i32,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn notify_dbus(
+    summary: &str,
+    escaped_body: &str,
+    action_label: Option<&str>,
+    on: Option<OnAction>,
+) -> std::result::Result<(), (String, Option<OnAction>)> {
+    use futures_core::Stream;
+    use std::num::NonZeroUsize;
+    use std::pin::Pin;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::task::{Poll, Waker};
+    use std::time::Duration;
+
+    const NOTIF_IFACE: &str = "org.freedesktop.Notifications";
+    const NOTIF_PATH: &str = "/org/freedesktop/Notifications";
+    const DBUS_NAME: &str = "org.freedesktop.DBus";
+    const DBUS_PATH: &str = "/org/freedesktop/DBus";
+    const MAX_WAIT: Duration = Duration::from_secs(3600);
+
+    let conn = match zbus::block_on(
+        zbus::connection::Builder::session()
+            .method_timeout(Duration::from_secs(5))
+            .build(),
+    ) {
+        Ok(c) => c,
+        Err(e) => return Err((e.to_string(), on)),
+    };
+
+    // Resolve the current owner and subscribe to both its signals and
+    // NameOwnerChanged before calling Notify, so an instant click, close, or
+    // notification-daemon restart cannot leak this thread or cross-fire IDs.
+    let (owner, mut notif_stream, mut owner_stream) = if on.is_some() {
+        let get_owner = || {
+            zbus::block_on(conn.call_method(
+                Some(DBUS_NAME),
+                DBUS_PATH,
+                Some(DBUS_NAME),
+                "GetNameOwner",
+                &(NOTIF_IFACE,),
+            ))
+        };
+        let owner_reply = match get_owner() {
+            Ok(r) => r,
+            Err(_) => {
+                // D-Bus activatable daemons (mako, dunst, swaync) have no owner
+                // until started; activate once before falling back.
+                let _ = zbus::block_on(conn.call_method(
+                    Some(DBUS_NAME),
+                    DBUS_PATH,
+                    Some(DBUS_NAME),
+                    "StartServiceByName",
+                    &(NOTIF_IFACE, 0u32),
+                ));
+                match get_owner() {
+                    Ok(r) => r,
+                    Err(e) => return Err((e.to_string(), on)),
+                }
+            }
+        };
+        let owner = match owner_reply.body().deserialize::<String>() {
+            Ok(o) => o,
+            Err(e) => return Err((e.to_string(), on)),
+        };
+        let notif_rule = match zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(owner.as_str())
+            .interface(NOTIF_IFACE)
+            .path(NOTIF_PATH)
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => return Err((e.to_string(), on)),
+        };
+        let owner_rule = match zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(DBUS_NAME)
+            .interface(DBUS_NAME)
+            .member("NameOwnerChanged")
+            .path(DBUS_PATH)
+            .arg(0, NOTIF_IFACE)
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => return Err((e.to_string(), on)),
+        };
+        let notif_stream = match zbus::block_on(zbus::MessageStream::for_match_rule(
+            notif_rule,
+            &conn,
+            NonZeroUsize::new(64),
+        )) {
+            Ok(s) => s,
+            Err(e) => return Err((e.to_string(), on)),
+        };
+        let owner_stream = match zbus::block_on(zbus::MessageStream::for_match_rule(
+            owner_rule,
+            &conn,
+            NonZeroUsize::new(16),
+        )) {
+            Ok(s) => s,
+            Err(e) => return Err((e.to_string(), on)),
+        };
+        (Some(owner), Some(notif_stream), Some(owner_stream))
+    } else {
+        (None, None, None)
+    };
+
+    let args = notify_dbus_args(summary, escaped_body, action_label);
+    let reply = match zbus::block_on(conn.call_method(
+        Some(NOTIF_IFACE),
+        NOTIF_PATH,
+        Some(NOTIF_IFACE),
+        "Notify",
+        &args,
+    )) {
+        Ok(r) => r,
+        Err(e) => return Err((e.to_string(), on)),
+    };
+    let Ok(notif_id) = reply.body().deserialize::<u32>() else {
+        return Ok(());
+    };
+    let (Some(callback), Some(owner), Some(mut notif_stream), Some(mut owner_stream)) =
+        (on, owner, notif_stream.take(), owner_stream.take())
+    else {
+        return Ok(());
+    };
+
+    struct TimerState {
+        expired: bool,
+        cancelled: bool,
+        waker: Option<Waker>,
+    }
+    struct TimerGuard(Arc<(Mutex<TimerState>, Condvar)>);
+    impl Drop for TimerGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            if let Ok(mut st) = lock.lock() {
+                st.cancelled = true;
+                st.waker = None;
+                cv.notify_all();
+            }
+        }
+    }
+    let timer = Arc::new((
+        Mutex::new(TimerState {
+            expired: false,
+            cancelled: false,
+            waker: None,
+        }),
+        Condvar::new(),
+    ));
+    let _timer_guard = TimerGuard(Arc::clone(&timer));
+    let timer_thread = Arc::clone(&timer);
+    let _ = std::thread::Builder::new()
+        .name("timetable-notify-deadline".into())
+        .spawn(move || {
+            let (lock, cv) = &*timer_thread;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + MAX_WAIT;
+            while !st.cancelled {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    st.expired = true;
+                    if let Some(w) = st.waker.take() {
+                        w.wake();
+                    }
+                    return;
+                }
+                st = cv
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        });
+
+    enum WaitEvent {
+        Notif(Option<zbus::Result<zbus::Message>>),
+        Owner(Option<zbus::Result<zbus::Message>>),
+        Expired,
+    }
+    loop {
+        let ev = zbus::block_on(std::future::poll_fn(|cx| {
+            if let Poll::Ready(item) = Pin::new(&mut notif_stream).poll_next(cx) {
+                return Poll::Ready(WaitEvent::Notif(item));
+            }
+            if let Poll::Ready(item) = Pin::new(&mut owner_stream).poll_next(cx) {
+                return Poll::Ready(WaitEvent::Owner(item));
+            }
+            let (lock, _) = &*timer;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.expired {
+                return Poll::Ready(WaitEvent::Expired);
+            }
+            st.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }));
+        match ev {
+            WaitEvent::Expired => break,
+            WaitEvent::Owner(Some(Ok(msg))) => {
+                if let Ok((name, old_owner, new_owner)) =
+                    msg.body().deserialize::<(String, String, String)>()
+                {
+                    if name == NOTIF_IFACE && old_owner == owner && new_owner != owner {
+                        break;
+                    }
+                }
+            }
+            WaitEvent::Owner(_) => break,
+            WaitEvent::Notif(Some(Ok(msg))) => {
+                let header = msg.header();
+                let Some(member) = header.member().map(|m| m.as_str()) else {
+                    continue;
+                };
+                match member {
+                    "ActionInvoked" => {
+                        if let Ok((id, key)) = msg.body().deserialize::<(u32, String)>() {
+                            if id == notif_id && key == "go" {
+                                callback();
+                                break;
+                            }
+                        }
+                    }
+                    "NotificationClosed" => {
+                        if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>() {
+                            if id == notif_id {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WaitEvent::Notif(_) => break,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
+    let escaped = timetable_core::text::escape(body);
+    let (label, on) = match action {
+        Some((l, f)) => (Some(l.to_string()), Some(f)),
+        None => (None, None),
+    };
+    let (mut cmd, on) = notify_command(summary, &escaped, label.as_deref(), on);
     std::thread::spawn(move || match on {
         Some(f) => {
             if let Ok(out) = cmd.stdout(Stdio::piped()).output() {
@@ -124,24 +435,23 @@ pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn notify_command(
     summary: &str,
-    body: &str,
-    action: Option<(&str, OnAction)>,
+    escaped_body: &str,
+    action_label: Option<&str>,
+    on: Option<OnAction>,
 ) -> (Command, Option<OnAction>) {
     let mut cmd = Command::new("notify-send");
     cmd.arg("--app-name=Timetable")
         .arg("--icon=x-office-calendar")
         .arg("--urgency=normal");
-    let mut on = None;
-    if let Some((label, f)) = action {
+    let mut keep_on = None;
+    if let Some(label) = action_label {
         cmd.arg(format!("--action=go={label}"));
-        on = Some(f);
+        keep_on = on;
     }
     // The text comes from invitations: never an option, never markup.
-    cmd.arg("--")
-        .arg(summary)
-        .arg(timetable_core::text::escape(body));
+    cmd.arg("--").arg(summary).arg(escaped_body);
     cmd.stdin(Stdio::null()).stderr(Stdio::null());
-    (cmd, on)
+    (cmd, keep_on)
 }
 
 /// A notification through Notification Center. `osascript` needs no app
@@ -181,7 +491,8 @@ mod tests {
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn an_invitation_is_never_an_option_or_markup() {
-        let (cmd, _) = notify_command("--hint=byte:urgency:2", "<b>x</b> & y", None);
+        let escaped = timetable_core::text::escape("<b>x</b> & y");
+        let (cmd, _) = notify_command("--hint=byte:urgency:2", &escaped, None, None);
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -190,6 +501,17 @@ mod tests {
         assert_eq!(args[i + 1], "--hint=byte:urgency:2");
         assert_eq!(args[i + 2], "&lt;b&gt;x&lt;/b&gt; &amp; y");
         assert_eq!(args.len(), i + 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dbus_payload_sets_app_icon_and_actions() {
+        let args = notify_dbus_args("Standup", "in 5m", Some("Join"));
+        assert_eq!(args.0, "Timetable");
+        assert_eq!(args.2, "x-office-calendar");
+        assert_eq!(args.3, "Standup");
+        assert_eq!(args.4, "in 5m");
+        assert_eq!(args.5, vec!["go", "Join"]);
     }
 
     #[test]

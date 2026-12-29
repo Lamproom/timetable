@@ -944,14 +944,57 @@ fn doctor() -> Result<i32> {
                 "not found; the drawer opens centered",
             ),
         }
-        let has = on_path("notify-send");
+        let dbus_has_owner = {
+            #[cfg(target_os = "linux")]
+            {
+                zbus::block_on(
+                    zbus::connection::Builder::session()
+                        .method_timeout(std::time::Duration::from_secs(2))
+                        .build(),
+                )
+                .ok()
+                .map(|conn| {
+                    let owned = zbus::block_on(conn.call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &("org.freedesktop.Notifications",),
+                    ))
+                    .ok()
+                    .and_then(|reply| reply.body().deserialize::<bool>().ok())
+                    .unwrap_or(false);
+                    if owned {
+                        return true;
+                    }
+                    zbus::block_on(conn.call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "ListActivatableNames",
+                        &(),
+                    ))
+                    .ok()
+                    .and_then(|reply| reply.body().deserialize::<Vec<String>>().ok())
+                    .is_some_and(|names| names.iter().any(|n| n == "org.freedesktop.Notifications"))
+                })
+                .unwrap_or(false)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+            }
+        };
+        let has_notify_send = on_path("notify-send");
         d.check(
-            Some(has),
-            "notify-send",
-            if has {
-                "reminders and the end of a focus block"
+            Some(dbus_has_owner || has_notify_send),
+            "notifications",
+            if dbus_has_owner {
+                "D-Bus org.freedesktop.Notifications (reminders and focus blocks)"
+            } else if has_notify_send {
+                "notify-send fallback (no org.freedesktop.Notifications owner answered)"
             } else {
-                "not on PATH; no notifications"
+                "no org.freedesktop.Notifications owner or notify-send; no notifications"
             },
         );
         check_opener(&mut d, &cfg);
