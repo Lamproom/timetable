@@ -9,12 +9,12 @@
 .header .lamp.own { color: alpha(@ba_go, 0.7); }
 .header .chip.own { color: alpha(@ba_go, 0.85); background: alpha(@ba_go, 0.08); font-weight: normal; }
 
-.allday { color: @ba_violet; font-size: 11.5px; }
+.allday { color: @ba_violet; font-size: 0.88em; }
 /* Quiet banner and inline preset picker. */
 .quiet-banner {
   border-radius: 8px;
   padding: 5px 10px;
-  font-size: 11px;
+  font-size: 0.85em;
   border: 1px solid @ba_border;
   background: alpha(@ba_idle, 0.1);
 }
@@ -55,7 +55,7 @@
 }
 .t-label {
   color: @ba_dim;
-  font-size: 10.5px;
+  font-size: 0.82em;
   font-weight: bold;
   letter-spacing: 1px;
 }
@@ -68,7 +68,7 @@
 /* ---- zones ---- */
 .zone { padding: 7px 10px; }
 .zone .big {
-  font-size: 20px;
+  font-size: 1.54em;
   font-weight: bold;
   font-feature-settings: "tnum";
 }
@@ -79,13 +79,13 @@
 .card.stop { border-color: alpha(@ba_stop, 0.5); background: mix(@ba_tile, @ba_stop, 0.07); }
 .card.own { border-color: alpha(@ba_go, 0.3); background: mix(@ba_tile, @ba_go, 0.04); }
 .card.quiet { border-color: alpha(@ba_violet, 0.32); background: mix(@ba_tile, @ba_violet, 0.04); }
-.event-title { font-size: 15px; font-weight: bold; }
-.when { color: @ba_dim; font-size: 11.5px; }
-.then { color: @ba_dim; font-size: 11px; }
+.event-title { font-size: 1.15em; font-weight: bold; }
+.when { color: @ba_dim; font-size: 0.88em; }
+.then { color: @ba_dim; font-size: 0.85em; }
 
 /* `view` is also a GTK class, which paints a light background. */
 .actions.view { background: none; }
-.actions.view button { padding: 1px 9px; font-size: 10.5px; }
+.actions.view button { padding: 1px 9px; font-size: 0.82em; }
 
 /* ---- the day strip ---- */
 .daystrip {
@@ -96,7 +96,7 @@
   background: alpha(@ba_accent, 0.32);
   border-radius: 4px;
   color: @ba_fg;
-  font-size: 10.5px;
+  font-size: 0.82em;
   padding: 0 5px;
 }
 .daystrip .ev.past { background: alpha(@ba_accent, 0.14); color: @ba_dim; }
@@ -127,30 +127,30 @@
   border-radius: 4px;
 }
 .daystrip .gap.focus { border-color: @ba_go; background: alpha(@ba_go, 0.1); }
-.daystrip .gap label { color: alpha(@ba_go, 0.85); font-size: 10.5px; padding: 0 4px; }
+.daystrip .gap label { color: alpha(@ba_go, 0.85); font-size: 0.82em; padding: 0 4px; }
 .daystrip .grid { background: alpha(@ba_dim, 0.14); }
 .daystrip .nowline { background: @ba_stop; }
 .daystrip .nowtag {
   background: @ba_stop;
   border-radius: 3px;
   color: @ba_ink;
-  font-size: 10.5px;
+  font-size: 0.82em;
   font-weight: bold;
   font-feature-settings: "tnum";
   padding: 0 3px;
 }
-.daystrip .tick { color: @ba_dim; font-size: 10.5px; }
+.daystrip .tick { color: @ba_dim; font-size: 0.82em; }
 
 /* The timeline view: the same day, top to bottom. */
-.timeline .ev { font-size: 10.5px; padding: 2px 6px; }
+.timeline .ev { font-size: 0.82em; padding: 2px 6px; }
 .timeline .gap label { padding: 3px 6px; }
 
 /* ---- the month ---- */
-.month .month-name { font-size: 11px; color: @ba_fg; }
+.month .month-name { font-size: 0.85em; color: @ba_fg; }
 .month .free-left { color: @ba_go; }
 .month .dow {
   color: @ba_dim;
-  font-size: 10.5px;
+  font-size: 0.82em;
   font-weight: bold;
   letter-spacing: 1px;
   padding-left: 8px;
@@ -172,8 +172,8 @@
 .month .cell.today .num { background: @ba_accent; color: @ba_ink; border-radius: 5px; padding: 0 5px; }
 /* The cursor: where Enter goes, and the day the day view shows. */
 .month .cell.sel { border-color: alpha(@ba_caution, 0.85); box-shadow: inset 0 0 0 1px alpha(@ba_caution, 0.85); }
-.month .num { font-weight: bold; font-size: 12px; font-feature-settings: "tnum"; }
-.month .free { color: @ba_go; font-size: 10.5px; }
+.month .num { font-weight: bold; font-size: 0.92em; font-feature-settings: "tnum"; }
+.month .free { color: @ba_go; font-size: 0.82em; }
 .mini { background: @ba_well; border-radius: 3px; }
 .mini .blk { background: alpha(@ba_accent, 0.6); border-radius: 2px; }
 .mini .blk.own { background: alpha(@ba_go, 0.38); }
@@ -187,7 +187,7 @@
 .rib {
   background: alpha(@ba_violet, 0.22);
   color: @ba_violet;
-  font-size: 10.5px;
+  font-size: 0.82em;
   border-radius: 4px;
   padding: 0 6px;
 }
@@ -195,16 +195,16 @@
 .rib.cont-r { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 
 /* The month in the timeline's left column. */
-.mm .h { color: @ba_dim; font-size: 10.5px; font-weight: bold; }
+.mm .h { color: @ba_dim; font-size: 0.82em; font-weight: bold; }
 .mm .mday { border-radius: 5px; padding: 2px 0 0 0; }
 .mm .mday:hover { background: @ba_tile_hover; }
-.mm .mday .n { font-size: 11px; font-feature-settings: "tnum"; }
+.mm .mday .n { font-size: 0.85em; font-feature-settings: "tnum"; }
 .mm .mday.we .n { color: @ba_dim; }
 .mm .mday.out .n { color: @ba_idle; }
 .mm .mday.today { background: @ba_accent; }
 .mm .mday.today .n { color: @ba_ink; font-weight: bold; }
 .mm .mday.shown { box-shadow: inset 0 0 0 1px @ba_caution; }
-.mm .dots { color: @ba_accent; font-size: 11px; letter-spacing: 1px; min-height: 9px; margin-top: -4px; }
+.mm .dots { color: @ba_accent; font-size: 0.85em; letter-spacing: 1px; min-height: 9px; margin-top: -4px; }
 .mm .mday.today .dots { color: @ba_ink; }
 
 /* ---- the rest of today ---- */
@@ -212,7 +212,7 @@
 .rows .past { color: @ba_idle; }
 .rows .silenced { color: @ba_idle; opacity: 0.6; text-decoration-line: line-through; }
 .rows .current { color: @ba_accent; font-weight: bold; }
-.rows .kind { color: @ba_dim; font-size: 11px; }
+.rows .kind { color: @ba_dim; font-size: 0.85em; }
 .rows .own { color: alpha(@ba_go, 0.85); }
 .rows .maybe, .rows .unanswered { font-style: italic; }
 .rows .unanswered { color: @ba_dim; }
@@ -221,7 +221,7 @@
 .card.focus-on { border-color: alpha(@ba_go, 0.45); background: mix(@ba_tile, @ba_go, 0.06); }
 .card.focus-on .t-label.head { color: @ba_go; }
 .countdown {
-  font-size: 20px;
+  font-size: 1.54em;
   font-weight: bold;
   color: @ba_go;
   font-feature-settings: "tnum";
@@ -232,52 +232,3 @@
 .rows > box.editable { border-radius: 4px; margin: 0 -4px; padding: 0 4px; }
 .rows > box.editable:hover { background: alpha(@ba_fg, 0.07); }
 .event-title.editable:hover { text-decoration: underline; }
-
-/* ---- bar-anchor v0.7.0 scale presets ---- */
-window.drawer.scale-comfort .allday,
-window.drawer.scale-comfort .when { font-size: 13px; }
-window.drawer.scale-comfort .quiet-banner,
-window.drawer.scale-comfort .then,
-window.drawer.scale-comfort .month .month-name,
-window.drawer.scale-comfort .mm .mday .n,
-window.drawer.scale-comfort .mm .dots,
-window.drawer.scale-comfort .rows .kind { font-size: 12.5px; }
-window.drawer.scale-comfort .t-label,
-window.drawer.scale-comfort .daystrip .ev,
-window.drawer.scale-comfort .month .dow { font-size: 11.5px; }
-window.drawer.scale-comfort .zone .big,
-window.drawer.scale-comfort .countdown { font-size: 23px; }
-window.drawer.scale-comfort .event-title { font-size: 17px; }
-window.drawer.scale-comfort .actions.view button,
-window.drawer.scale-comfort .timeline .ev { font-size: 12px; }
-window.drawer.scale-comfort .daystrip .nowtag,
-window.drawer.scale-comfort .daystrip .tick,
-window.drawer.scale-comfort .mm .h,
-window.drawer.scale-comfort .daystrip .gap label,
-window.drawer.scale-comfort .month .free,
-window.drawer.scale-comfort .rib { font-size: 11px; }
-window.drawer.scale-comfort .month .num { font-size: 14px; }
-
-window.drawer.scale-large .allday,
-window.drawer.scale-large .when { font-size: 14.5px; }
-window.drawer.scale-large .quiet-banner,
-window.drawer.scale-large .then,
-window.drawer.scale-large .month .month-name,
-window.drawer.scale-large .mm .mday .n,
-window.drawer.scale-large .mm .dots,
-window.drawer.scale-large .rows .kind { font-size: 13.5px; }
-window.drawer.scale-large .t-label,
-window.drawer.scale-large .daystrip .ev,
-window.drawer.scale-large .month .dow { font-size: 12.5px; }
-window.drawer.scale-large .zone .big,
-window.drawer.scale-large .countdown { font-size: 25px; }
-window.drawer.scale-large .event-title { font-size: 19px; }
-window.drawer.scale-large .actions.view button,
-window.drawer.scale-large .timeline .ev { font-size: 13px; }
-window.drawer.scale-large .daystrip .nowtag,
-window.drawer.scale-large .daystrip .tick,
-window.drawer.scale-large .mm .h,
-window.drawer.scale-large .daystrip .gap label,
-window.drawer.scale-large .month .free,
-window.drawer.scale-large .rib { font-size: 12px; }
-window.drawer.scale-large .month .num { font-size: 15px; }
