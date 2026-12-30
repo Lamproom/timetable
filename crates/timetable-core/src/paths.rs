@@ -225,6 +225,21 @@ pub fn waybar_dir() -> PathBuf {
     xdg_config().join("waybar")
 }
 
+/// Whether a program of this name is on `PATH` and can be run.
+pub fn on_path(name: &str) -> bool {
+    #[cfg(unix)]
+    let runs = |p: PathBuf| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    #[cfg(not(unix))]
+    let runs = |p: PathBuf| p.is_file();
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path)
+            .any(|d| runs(d.join(name)) || (cfg!(windows) && runs(d.join(format!("{name}.exe")))))
+    })
+}
+
 /// Shows a path under the home directory as `~/...`.
 pub fn tilde(p: &std::path::Path) -> String {
     let home = home();

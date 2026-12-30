@@ -88,7 +88,9 @@ minute late. Timetable replaces both scripts and makes that hunt one click.
 The date, how many events today, when the calendar was last read and a
 state chip. All-day events under that. A tile per zone with its time and
 offset. The next meeting (or the one you're in) with its time, where it is,
-**Join on workspace 2** and **Copy link**. The day from 08:00 to 18:00
+**Join on workspace 2** and **Copy link**, and with
+[Logbook](https://github.com/Lamproom/logbook) 0.10 a **Green room** to check
+your camera, mic and lights in first. The day from 08:00 to 18:00
 (wider when your day is), with a red now line and each free gap saying how
 long it is, two ways: a strip across the drawer with every hour marked and
 the rest of today listed under it, or a timeline beside the rest, tall
@@ -112,7 +114,7 @@ next meeting amber. Point at a day for its events; click it (or
 In the timeline layout a small month sits in the left column with the same
 buttons: a dot for every two meetings, a click shows that day on the right.
 
-<kbd>j</kbd> joins, <kbd>c</kbd> copies the link, <kbd>e</kbd> opens the
+<kbd>j</kbd> joins, <kbd>g</kbd> opens the green room, <kbd>c</kbd> copies the link, <kbd>e</kbd> opens the
 card's event in Google Calendar, <kbd>f</kbd> starts or
 stops a focus block, <kbd>q</kbd> opens the quiet picker, <kbd>v</kbd> switches the day's view, <kbd>m</kbd>
 switches between the day and the month, <kbd>←</kbd> and <kbd>→</kbd> move a

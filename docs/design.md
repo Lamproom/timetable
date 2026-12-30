@@ -352,6 +352,16 @@ fails within 300 ms is an error, shown in the drawer or as a "Could not
 join" notification when a reminder's button asked; otherwise the event is
 marked joined (see the bar). `--dry-run` only reports the event and link.
 
+### The green room
+
+With `logbook` on `PATH`, the card's **Green room** button and `g` run
+`logbook greenroom --meeting <title> --join-url <link>` detached (0.10 or
+newer): Logbook's window with the camera, the mic's level and the key lights.
+Title and link are arguments, never a shell's. The drawer closes once it has
+run for 300 ms; one that failed by then is said in the drawer. Its Join sends
+`join` with the event's key to this daemon, once the camera is free, so
+`join.workspace`, `join.opener` and the joined mark work as from the drawer.
+
 ## Editing in Google Calendar
 
 Timetable never changes the calendar; it gets you to where you can. A
@@ -786,6 +796,7 @@ whether `timetable-board` starts and is the same version.
 | Key | Action |
 |---|---|
 | <kbd>j</kbd> | Join the meeting on the card |
+| <kbd>g</kbd> | Open Logbook's green room for it, when Logbook is installed |
 | <kbd>c</kbd> | Copy its link |
 | <kbd>e</kbd> | Open its event in Google Calendar (so does a click on any event) |
 | <kbd>f</kbd> | Start or stop a focus block |

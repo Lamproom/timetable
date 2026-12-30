@@ -751,16 +751,6 @@ fn print_check(ok: Option<bool>, what: &str, detail: &str) {
     }
 }
 
-fn on_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p).any(|d| {
-                d.join(bin).is_file() || (cfg!(windows) && d.join(format!("{bin}.exe")).is_file())
-            })
-        })
-        .unwrap_or(false)
-}
-
 /// The program `join.opener` runs, past any `NAME=value` before it.
 fn opener_program(opener: &str) -> Option<String> {
     let line = paths::expand_command(opener);
@@ -779,7 +769,7 @@ fn check_opener(d: &mut Doctor, cfg: &Config) {
     let ok = if program.contains(['/', '\\']) {
         std::path::Path::new(&program).exists()
     } else {
-        !program.is_empty() && on_path(&program)
+        !program.is_empty() && paths::on_path(&program)
     };
     d.check(
         Some(ok),
@@ -1048,7 +1038,7 @@ fn doctor() -> Result<i32> {
                 std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
             }
         };
-        let has_notify_send = on_path("notify-send");
+        let has_notify_send = paths::on_path("notify-send");
         d.check(
             Some(dbus_has_owner || has_notify_send),
             "notifications",
@@ -1097,7 +1087,7 @@ fn doctor() -> Result<i32> {
 /// Windows and macOS: what stands in for the Linux desktop pieces.
 fn desktop_checks(d: &mut Doctor, cfg: &Config) {
     if cfg!(target_os = "macos") {
-        let ok = on_path("osascript");
+        let ok = paths::on_path("osascript");
         d.check(
             Some(ok),
             "osascript",

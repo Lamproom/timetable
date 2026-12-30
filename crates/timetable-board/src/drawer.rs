@@ -1,6 +1,6 @@
 //! The drawer: the date and the state, three zone tiles, the next (or
-//! current) meeting with Join and Copy link, the day with its free gaps and
-//! a now line, and the focus card. The day is a strip across the drawer
+//! current) meeting with Join, Green room and Copy link, the day with its free
+//! gaps and a now line, and the focus card. The day is a strip across the drawer
 //! with the rest of today listed under it, or a timeline beside the rest;
 //! a button and `v` switch between them. The Day | Month switch (and `m`)
 //! swaps the day for the month: six weeks of days, each a tiny day strip,
@@ -21,6 +21,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::process::{Command, Stdio};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 use timetable_core::agenda::{self, QuietReason, Span, State};
@@ -43,6 +44,8 @@ pub enum Msg {
     Reload,
     /// What was asked for could not be done, and why.
     Failed(String),
+    /// Logbook's green room opened.
+    GreenRoom,
     /// The daemon's answer to a `range` request: `None` when it failed.
     Range {
         span: Span,
@@ -68,6 +71,10 @@ const MINI_H: i32 = 12;
 const MAX_DAYS: i64 = 36500;
 /// Timetable's own widgets, over bar-anchor's look.
 const APP_CSS: &str = include_str!("style.css");
+/// The Lamproom app with the green room.
+const LOGBOOK: &str = "logbook";
+/// How long `logbook greenroom` has to fail before it is taken to be open.
+const GREEN_ROOM_GRACE: Duration = Duration::from_millis(300);
 
 /// How the drawer shows the day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +463,7 @@ pub struct Drawer {
     next_when: gtk::Label,
     next_then: gtk::Label,
     join_btn: gtk::Button,
+    green_btn: gtk::Button,
     copy_btn: gtk::Button,
     next_event: RefCell<Option<Event>>,
 
@@ -607,10 +615,15 @@ impl Drawer {
             "Join",
             "Switch to the meeting workspace and open the link (j)",
         );
+        let green_btn = button(
+            "Green room",
+            "Check your camera, mic and lights first, in Logbook (g)",
+        );
         let copy_btn = button("Copy link", "Copy the meeting link (c)");
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         btns.add_css_class("actions");
         btns.append(&join_btn);
+        btns.append(&green_btn);
         btns.append(&copy_btn);
         let next_card = gtk::Box::new(gtk::Orientation::Vertical, 5);
         next_card.add_css_class("card");
@@ -836,6 +849,7 @@ impl Drawer {
             next_when,
             next_then,
             join_btn,
+            green_btn,
             copy_btn,
             next_event: RefCell::new(None),
             view: Cell::new(View::load()),
@@ -1164,6 +1178,7 @@ impl Drawer {
             });
         };
         bind(&self.join_btn, Box::new(|d| d.join()));
+        bind(&self.green_btn, Box::new(|d| d.green_room()));
         bind(&self.copy_btn, Box::new(|d| d.copy()));
         {
             let t = &self.next_title;
@@ -1334,7 +1349,14 @@ impl Drawer {
                 }
             }
             // Said for 8 seconds once the drawer is open.
-            Msg::Failed(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
+            Msg::Failed(e) => {
+                self.green_btn.set_sensitive(true);
+                self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
+            }
+            Msg::GreenRoom => {
+                self.green_btn.set_sensitive(true);
+                self.hide(Close::Asked);
+            }
             Msg::Link(Link::Event(BoardEvent::Quit)) => {
                 if let Some(app) = self.shell.window().application() {
                     self.quit(&app);
@@ -1440,6 +1462,7 @@ impl Drawer {
                 self.set_mode(OpenView::Day)
             }
             gdk::Key::j => self.join(),
+            gdk::Key::g => self.green_room(),
             gdk::Key::c => self.copy(),
             gdk::Key::e => self.edit(),
             gdk::Key::f => self.toggle_focus(),
@@ -1512,6 +1535,46 @@ impl Drawer {
                 dry_run: false,
             },
         );
+    }
+
+    /// Opens Logbook's green room for the meeting on the card. Its Join
+    /// comes back here through the daemon, which knows the link.
+    fn green_room(&self) {
+        // Hidden without a link or without Logbook, off while one opens (a
+        // second would end the first), and the key with it.
+        if !self.green_btn.is_visible() || !self.green_btn.get_sensitive() {
+            return;
+        }
+        let Some(mut cmd) = self
+            .next_event
+            .borrow()
+            .as_ref()
+            .and_then(green_room_command)
+        else {
+            return;
+        };
+        self.green_btn.set_sensitive(false);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let failed = |why: String| Msg::Failed(format!("Logbook's green room: {why}"));
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send_blocking(failed(e.to_string()));
+                    return;
+                }
+            };
+            // It stays while its window is open. One that ends at once did
+            // not know the command.
+            std::thread::sleep(GREEN_ROOM_GRACE);
+            let _ = tx.send_blocking(match child.try_wait() {
+                Ok(Some(s)) if !s.success() => {
+                    failed(format!("it did not open ({s}); it needs Logbook 0.10"))
+                }
+                _ => Msg::GreenRoom,
+            });
+            let _ = child.wait();
+        });
     }
 
     /// Events open in Google Calendar: the calendar is one.
@@ -1958,6 +2021,7 @@ impl Drawer {
                 self.next_when.set_visible(false);
             }
             self.join_btn.set_visible(false);
+            self.green_btn.set_visible(false);
             self.copy_btn.set_visible(false);
             self.next_then.set_visible(false);
             *self.next_event.borrow_mut() = None;
@@ -1979,6 +2043,7 @@ impl Drawer {
             self.next_title.set_label("Nothing else on the calendar");
             self.next_when.set_visible(false);
             self.join_btn.set_visible(false);
+            self.green_btn.set_visible(false);
             self.copy_btn.set_visible(false);
             self.next_then.set_visible(false);
             *self.next_event.borrow_mut() = None;
@@ -2035,6 +2100,8 @@ impl Drawer {
         let has_link = e.link.is_some();
         self.join_btn.set_sensitive(self.connected.get());
         self.join_btn.set_visible(has_link);
+        self.green_btn
+            .set_visible(has_link && paths::on_path(LOGBOOK));
         self.copy_btn.set_visible(has_link);
         let urgent = matches!(st.state, State::Soon | State::Now);
         set_class(&self.join_btn, "primary", urgent);
@@ -2900,6 +2967,22 @@ impl Drawer {
     }
 }
 
+/// `logbook greenroom` for an event with a link. The title and the link come
+/// from an invitation: each is one argument, after the flag that takes it,
+/// and no shell reads them.
+fn green_room_command(e: &Event) -> Option<Command> {
+    let link = e.link.as_deref()?;
+    let mut c = Command::new(LOGBOOK);
+    c.args(["greenroom", "--meeting", e.title_or_default()])
+        .args(["--join-url", link])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // The drawer's process ends when it is idle; the green room stays.
+    timetable_core::sys::detach(&mut c);
+    Some(c)
+}
+
 fn cfg_workspace(cfg: &Config) -> Option<String> {
     let ws = cfg.join.workspace.trim();
     (!ws.is_empty()).then(|| ws.to_string())
@@ -2933,6 +3016,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_invitations_title_stays_one_argument() {
+        let mut e = Event {
+            title: "--device=/dev/x; $(id)".into(),
+            link: Some("https://zoom.us/j/1?pwd=a&b=c".into()),
+            ..Default::default()
+        };
+        let c = green_room_command(&e).unwrap();
+        let args: Vec<_> = c.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(c.get_program(), "logbook");
+        assert_eq!(
+            args,
+            [
+                "greenroom",
+                "--meeting",
+                "--device=/dev/x; $(id)",
+                "--join-url",
+                "https://zoom.us/j/1?pwd=a&b=c"
+            ]
+        );
+        e.link = None;
+        assert!(green_room_command(&e).is_none());
     }
 
     /// GTK reads the stylesheet without an error. Needs a display; skips
