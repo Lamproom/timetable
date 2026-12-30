@@ -197,32 +197,45 @@ impl std::error::Error for AlreadyRunning {}
 pub const ALREADY_RUNNING: i32 = 75;
 
 /// Two daemons started at once (one per bar) must not both bind: the second
-/// would take the first one's socket.
+/// would take the first one's socket. Only a lock someone holds means one
+/// runs; a file system that cannot lock is an error of its own, or the
+/// service would take it for a daemon and never try again.
 #[cfg(unix)]
 fn lock(path: &Path) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
+    let at = crate::paths::lock_path();
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(crate::paths::lock_path())?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(AlreadyRunning(path.display().to_string()).into());
+        .open(&at)
+        .with_context(|| format!("opening {}", at.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(AlreadyRunning(path.display().to_string()).into())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", at.display()))
+        }
     }
-    Ok(lock)
 }
 
 /// Windows: an open with no sharing fails while another daemon holds it.
 #[cfg(windows)]
 fn lock(path: &Path) -> Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let at = crate::paths::lock_path();
     std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .share_mode(0)
-        .open(crate::paths::lock_path())
-        .map_err(|_| AlreadyRunning(path.display().to_string()).into())
+        .open(&at)
+        .map_err(|e| match e.raw_os_error() {
+            Some(ERROR_SHARING_VIOLATION) => AlreadyRunning(path.display().to_string()).into(),
+            _ => anyhow::Error::new(e).context(format!("opening {}", at.display())),
+        })
 }
 
 #[cfg(windows)]

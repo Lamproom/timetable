@@ -42,8 +42,11 @@ const IDLE_EVERY: u64 = 30;
 /// A meeting this close (or this recently over) keeps reads at
 /// `calendar.refresh`.
 const NEAR: i64 = 2 * 3600;
-/// A daemon with no calendar, no bar and no drawer ends after this long.
-const UNUSED: Duration = Duration::from_secs(3600);
+/// A daemon with no calendar, no bar and no drawer ends after this long. The
+/// lock is one per runtime directory, so a test that brings its own directory
+/// brings its own daemon, and nothing but this ends the one it leaves. A bar
+/// or a command starts it again.
+const UNUSED: Duration = Duration::from_secs(300);
 /// How long to wait before a reminder nothing could show is tried again.
 const REMIND_AGAIN: Duration = Duration::from_secs(15);
 /// Rewrite `agenda.json` at least this often even when events match, so the

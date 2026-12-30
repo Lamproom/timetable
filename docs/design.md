@@ -73,7 +73,8 @@ The runtime directory is mode 0700, the socket 0600, the logs 0600, and the
 state and cache files are written 0600 through a temporary file. The daemon holds an
 `flock` on the lock file for its lifetime: two bars (one per monitor) start
 `timetable bar` at the same moment, and the loser exits (status 75) instead
-of unlinking the winner's socket. A daemon whose socket file is gone or is
+of unlinking the winner's socket. A lock file that cannot be opened or locked
+is an error (status 1), not a daemon that runs. A daemon whose socket file is gone or is
 another one (the runtime directory was cleaned) cannot be reached: it exits
 within 2 seconds and the bar starts a new one. The cache holds expanded events (titles,
 times, links), the window they cover, when they were read and a hash of the
@@ -90,8 +91,11 @@ whatever runs the bar, and restarting that service stops it. The packaged
 owns it instead: when the unit is enabled or running, the installed binary
 starts the daemon through systemd. The unit restarts it after a crash and
 after `timetable restart`, except on status 75: another daemon holds the
-lock, or this one ended for want of use. A daemon with no calendar, no bar
-and no drawer ends after an hour, so one left by a test does not stay.
+lock, or this one ended for want of use. The lock is one per runtime
+directory, so a test with a directory of its own gets a daemon of its own,
+which nothing stops when the test ends. A daemon with no calendar, no bar, no
+drawer and no focus block therefore ends after 5 minutes; the next bar or
+command starts it again.
 
 On Windows the config is under `%APPDATA%\timetable`; state, cache and the
 runtime directory are `state`, `cache` and `run` under
