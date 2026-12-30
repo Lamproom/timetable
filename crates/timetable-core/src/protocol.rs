@@ -79,6 +79,8 @@ pub enum Request {
     BoardVisible {
         visible: bool,
     },
+    /// The drawer's closing motion is over and its surface is gone.
+    BoardHidden,
     /// Switches to the meeting workspace and opens the link of the event
     /// with this key (`uid@start`), or of the current or next meeting.
     /// `dry_run` only says what it would open.
@@ -169,6 +171,19 @@ pub enum Event {
     Quit,
 }
 
+/// Today as fractions of its hours, for a bar that draws it (Gantry's
+/// day-strip ribbon). Waybar ignores it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Strip {
+    pub now: f64,
+    /// Meetings, overlapping ones joined.
+    pub events: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<[f64; 2]>,
+}
+
 /// The line a waybar `custom` module with `"return-type": "json"` reads.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct BarLine {
@@ -177,6 +192,8 @@ pub struct BarLine {
     pub class: Vec<String>,
     pub alt: String,
     pub tooltip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip: Option<Strip>,
 }
 
 /// Sends one request and reads one reply, waiting at most `timeout`.

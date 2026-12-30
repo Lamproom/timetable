@@ -1,0 +1,33 @@
+# Starts the Timetable daemon with the graphical session. Without it,
+# `timetable bar` starts the daemon the first time the bar runs it, inside the
+# bar's own service if it has one: restarting that service then stops the
+# daemon too.
+#
+#   systemctl --user enable --now timetable.service
+#
+# Installed by the packages to /usr/lib/systemd/user. For a ~/.local/bin
+# install, copy it to ~/.config/systemd/user/ and set
+# ExecStart=%h/.local/bin/timetable daemon.
+
+[Unit]
+Description=Timetable: your calendar in the bar's clock
+Documentation=https://github.com/Lamproom/timetable
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/timetable daemon
+# Back after a crash, and after an upgrade or `timetable restart` retires the
+# old daemon (exit 0).
+Restart=always
+RestartSec=2
+# 75: another daemon (one the bar or `timetable restart` started) holds the
+# lock, or this one had no calendar and nothing connected. Stop trying, and do
+# not call it a failure.
+RestartPreventExitStatus=75
+SuccessExitStatus=75
+# The browser Join opens is not the daemon's: it stays when this stops.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

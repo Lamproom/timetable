@@ -91,12 +91,14 @@ impl Loaded {
 const KEPT: usize = 6;
 
 /// The spans the daemon expanded for the drawer, newest last, and the ones
-/// it was asked for. A span is asked for once: again only after it was
-/// pushed out by newer ones, or after [`RangeCache::clear`].
+/// it was asked for: one at a time, then the latest one wanted meanwhile, so
+/// a held Page Down does not queue every month it passes. A span is asked for
+/// again only after newer ones pushed it out, or after [`RangeCache::clear`].
 #[derive(Debug, Default)]
 pub struct RangeCache {
     kept: Vec<(Span, Vec<Event>)>,
-    waiting: Vec<Span>,
+    asked: Option<Span>,
+    wanted: Option<Span>,
     failed: Vec<Span>,
 }
 
@@ -119,21 +121,23 @@ impl RangeCache {
         if self.failed.contains(&span) {
             return (Loaded::Failed, false);
         }
-        if self.waiting.contains(&span) {
+        if self.asked.is_some() {
+            self.wanted = Some(span).filter(|s| self.asked != Some(*s));
             return (Loaded::Reading, false);
         }
-        self.waiting.push(span);
+        self.asked = Some(span);
         (Loaded::Reading, true)
     }
 
     /// The daemon's answer, `None` when it failed. One for a span that is
     /// no longer waited for (the calendar was read again meanwhile) is out
-    /// of date and dropped.
-    pub fn answer(&mut self, span: Span, events: Option<Vec<Event>>) {
-        let Some(i) = self.waiting.iter().position(|s| *s == span) else {
-            return;
-        };
-        self.waiting.remove(i);
+    /// of date and dropped. Returns the span to ask for next, if one was
+    /// wanted meanwhile.
+    pub fn answer(&mut self, span: Span, events: Option<Vec<Event>>) -> Option<Span> {
+        if self.asked != Some(span) {
+            return None;
+        }
+        self.asked = None;
         match events {
             Some(e) => {
                 self.kept.push((span, e));
@@ -142,6 +146,8 @@ impl RangeCache {
             }
             None => self.failed.push(span),
         }
+        let next = self.wanted.take()?;
+        self.want(next).1.then_some(next)
     }
 
     /// The calendar was read again, the config changed, or the daemon came
@@ -255,6 +261,23 @@ mod tests {
         }
         assert!(c.covering((10, 20)).is_none());
         assert_eq!(c.want(span(0)), (Loaded::Reading, true));
+    }
+
+    #[test]
+    fn months_passed_on_the_way_are_not_asked_for() {
+        let mut c = RangeCache::default();
+        assert_eq!(c.want((0, 1)), (Loaded::Reading, true));
+        for i in 1..9 {
+            assert_eq!(c.want((i, i + 1)), (Loaded::Reading, false));
+        }
+        assert_eq!(c.answer((0, 1), Some(vec![])), Some((8, 9)));
+        assert_eq!(c.answer((8, 9), Some(vec![])), None);
+        assert!(c.covering((8, 9)).is_some());
+        // Back on the month that is on its way: nothing else is needed.
+        c.want((20, 21));
+        c.want((21, 22));
+        c.want((20, 21));
+        assert_eq!(c.answer((20, 21), Some(vec![])), None);
     }
 
     #[test]

@@ -15,9 +15,11 @@
 //! the process, and the bar starts a new daemon.
 
 use anyhow::Result;
+use chrono::{Datelike, Weekday};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -34,7 +36,16 @@ use timetable_core::{agenda, expand, ical, now, now_secs, paths, quiet as quiet_
 /// How often the config file is checked for changes.
 const CONFIG_EVERY: Duration = Duration::from_secs(2);
 /// How often `calendar.away_feeds` are polled.
-const AWAY_EVERY: Duration = Duration::from_secs(30 * 60);
+const AWAY_EVERY: u64 = 30;
+/// Minutes between reads while nothing is near ([`read_every`]).
+const IDLE_EVERY: u64 = 30;
+/// A meeting this close (or this recently over) keeps reads at
+/// `calendar.refresh`.
+const NEAR: i64 = 2 * 3600;
+/// A daemon with no calendar, no bar and no drawer ends after this long.
+const UNUSED: Duration = Duration::from_secs(3600);
+/// How long to wait before a reminder nothing could show is tried again.
+const REMIND_AGAIN: Duration = Duration::from_secs(15);
 /// Rewrite `agenda.json` at least this often even when events match, so the
 /// cached `fetched_at` does not age past the startup limit.
 const CACHE_MAX_AGE: f64 = 3600.0;
@@ -75,6 +86,13 @@ struct State {
     validators: Option<Validators>,
     /// Window `(from, to)` used for the last primary expansion.
     last_window: Option<(i64, i64)>,
+    /// What `events` covers: `last_window`, or the cache's.
+    window: Option<(i64, i64)>,
+    /// Counts the reads that changed anything.
+    revision: u64,
+    /// Whole downloads, and reads answered with "not modified".
+    reads: u64,
+    unchanged: u64,
     /// Locations, validators, parsed feeds, warnings and matched events for
     /// `calendar.away_feeds`.
     away_locations: Vec<Option<Location>>,
@@ -82,13 +100,16 @@ struct State {
     away_feeds: Vec<Option<Arc<ical::Feed>>>,
     away_events: Vec<Vec<Event>>,
     away_warnings: Vec<Vec<String>>,
-    away_fetched_at: Option<Instant>,
+    /// When each away feed is due (`None`: now) and how often in a row its
+    /// command or address failed.
+    away_due: Vec<Option<Instant>>,
+    away_failed: Vec<u32>,
     focus: Option<Focus>,
     /// Manual quiet state or away override.
     quiet: Quiet,
     /// Reminders already sent: `uid@start#minutes`.
     reminded: HashSet<String>,
-    /// Events Join opened (`uid@start`), sorted. Memory only.
+    /// Events Join opened (`uid@start`), sorted.
     joined: Vec<String>,
     /// The calendar's id (for Google, the owner's address), from the last
     /// read: event pages in Google Calendar name it.
@@ -118,8 +139,10 @@ struct State {
     bar_line: String,
     pending: Option<BoardEvent>,
     board_started: Option<Instant>,
-    /// The drawer says it is on screen.
+    /// The drawer says it is open.
     visible: bool,
+    /// Its surface may still be there, closing.
+    on_screen: bool,
 }
 
 pub struct Daemon {
@@ -214,7 +237,48 @@ fn config_mtime() -> Option<SystemTime> {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Cache {
     fetched_at: f64,
+    /// What the events cover. Older caches do not say.
+    #[serde(default)]
+    window: Option<(i64, i64)>,
+    /// Which calendar it was ([`calendar_id`]). Older caches do not say.
+    #[serde(default)]
+    calendar: Option<String>,
     events: Vec<Event>,
+}
+
+/// Tells one configured calendar from another without naming it: a hash of
+/// the settings that decide what is read, so another calendar's cached
+/// events are never shown as this one's.
+fn calendar_id(cfg: &Config) -> String {
+    let c = &cfg.calendar;
+    let mut parts = vec![c.file.as_str(), &c.url, &c.url_command, &c.owner];
+    for f in &c.away_feeds {
+        parts.extend([f.file.as_str(), &f.url, &f.url_command]);
+        parts.extend(f.titles.iter().map(String::as_str));
+    }
+    // FNV-1a, which stays the same from one build to the next.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in p.bytes().chain([0xff]) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// Cached away events by the feed they came from, so a feed that cannot be
+/// read after a restart keeps what it said before.
+fn away_from_cache(events: &[Event], feeds: usize) -> Vec<Vec<Event>> {
+    (0..feeds)
+        .map(|i| {
+            let tag = format!("away-{i}:");
+            events
+                .iter()
+                .filter(|e| e.uid.starts_with(&tag))
+                .cloned()
+                .collect()
+        })
+        .collect()
 }
 
 fn load_cache() -> Option<Cache> {
@@ -225,11 +289,18 @@ fn load_cache() -> Option<Cache> {
 #[derive(serde::Serialize)]
 struct CacheRef<'a> {
     fetched_at: f64,
+    window: (i64, i64),
+    calendar: String,
     events: &'a [Event],
 }
 
-fn save_cache(fetched_at: f64, events: &[Event]) {
-    let body = match serde_json::to_vec(&CacheRef { fetched_at, events }) {
+fn save_cache(fetched_at: f64, window: (i64, i64), cfg: &Config, events: &[Event]) {
+    let body = match serde_json::to_vec(&CacheRef {
+        fetched_at,
+        window,
+        calendar: calendar_id(cfg),
+        events,
+    }) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("timetable: cannot encode the agenda cache: {e}");
@@ -246,6 +317,7 @@ enum Save {
     Focus(Option<Focus>),
     Quiet(Quiet),
     Reminded(Vec<String>),
+    Joined(Vec<String>),
     /// Answers when everything before it is written.
     Flush(mpsc::Sender<()>),
 }
@@ -258,6 +330,12 @@ fn writer(rx: mpsc::Receiver<Save>) {
             Save::Reminded(v) => {
                 let _ = paths::write_private(
                     &paths::reminded_file(),
+                    serde_json::to_string(&v).unwrap_or_default().as_bytes(),
+                );
+            }
+            Save::Joined(v) => {
+                let _ = paths::write_private(
+                    &paths::joined_file(),
                     serde_json::to_string(&v).unwrap_or_default().as_bytes(),
                 );
             }
@@ -317,6 +395,16 @@ fn load_reminded() -> HashSet<String> {
         .collect()
 }
 
+fn load_joined(now: i64) -> Vec<String> {
+    let mut v = std::fs::read_to_string(paths::joined_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default();
+    forget_joined(&mut v, now);
+    v.sort();
+    v
+}
+
 /// The start time inside a reminder key (`uid@start#minutes`).
 fn key_start(k: &str) -> Option<i64> {
     let (rest, _) = k.rsplit_once('#')?;
@@ -351,6 +439,10 @@ fn snapshot_at(st: &State, ticked_at: f64) -> Snapshot {
         warnings: st.warnings.clone(),
         google: st.google || st.events.iter().any(is_google),
         fetching_since: st.fetching_since,
+        window: st.window,
+        revision: st.revision,
+        reads: st.reads,
+        unchanged: st.unchanged,
         ticked_at,
     }
 }
@@ -389,7 +481,7 @@ fn refresh(st: &mut State, ticked_at: f64) {
 /// Whether the calendar is still the one `cfg` read: the config may change
 /// while a read is under way.
 fn same_calendar(st: &State, cfg: &Config) -> bool {
-    st.cfg.calendar == cfg.calendar && st.cfg.clock.zone == cfg.clock.zone
+    st.cfg.calendar == cfg.calendar && st.cfg.local_zone() == cfg.local_zone()
 }
 
 /// Reads every configured `calendar.away_feeds` entry when due, keeping only
@@ -417,27 +509,18 @@ fn fetch_away_feeds(
             st.away_feeds.clear();
             st.away_events.clear();
             st.away_warnings.clear();
-            st.away_fetched_at = None;
+            st.away_due.clear();
+            st.away_failed.clear();
             return (had, vec![], vec![]);
         }
         return (false, vec![], vec![]);
     }
-    let (mut locs, mut vals, mut feeds, mut prev_events, mut prev_warnings) = {
+    let (mut locs, mut vals, mut feeds, mut prev_events, mut prev_warnings, mut due, mut failed) = {
         let st = d.lock();
-        let due = window_changed || st.away_fetched_at.is_none_or(|t| t.elapsed() >= AWAY_EVERY);
-        if !due {
-            let merged = st
-                .away_events
-                .iter()
-                .flat_map(|v| v.iter().cloned())
-                .collect();
-            let warnings = st
-                .away_warnings
-                .iter()
-                .flat_map(|v| v.iter().cloned())
-                .collect();
-            return (false, merged, warnings);
-        }
+        let mut due = st.away_due.clone();
+        let mut failed = st.away_failed.clone();
+        due.resize(count, None);
+        failed.resize(count, 0);
         let mut locs = st.away_locations.clone();
         let mut vals = st.away_validators.clone();
         let mut feeds = st.away_feeds.clone();
@@ -448,14 +531,22 @@ fn fetch_away_feeds(
         feeds.resize(count, None);
         evs.resize(count, vec![]);
         warns.resize(count, vec![]);
-        (locs, vals, feeds, evs, warns)
+        (locs, vals, feeds, evs, warns, due, failed)
     };
-    let mut all_ok = true;
+    let start = Instant::now();
     let mut changed = false;
     let mut merged = vec![];
     let mut warnings = vec![];
     let mut old_feeds = vec![];
     for (i, af) in cfg.calendar.away_feeds.iter().enumerate() {
+        // A new day needs the feed again, but not a command that keeps
+        // failing (it may ask for a password).
+        let wanted = (window_changed && failed[i] == 0) || due[i].is_none_or(|t| t <= start);
+        if !wanted {
+            warnings.extend(prev_warnings[i].iter().cloned());
+            merged.extend(prev_events[i].iter().cloned());
+            continue;
+        }
         let src = fetch::source_of(&af.file, &af.url, &af.url_command);
         let loc = match locs[i].clone().filter(|_| src == Source::Command) {
             Some(l) => l,
@@ -467,7 +558,8 @@ fn fetch_away_feeds(
                     l
                 }
                 Err(e) => {
-                    all_ok = false;
+                    failed[i] = failed[i].saturating_add(1);
+                    due[i] = Some(Instant::now() + next_read(AWAY_EVERY, true, failed[i]));
                     let w = vec![format!("away feed {}: {e:#}", i + 1)];
                     warnings.extend(w.iter().cloned());
                     prev_warnings[i] = w;
@@ -477,7 +569,13 @@ fn fetch_away_feeds(
             },
         };
         let send_vals = vals[i].as_ref().filter(|_| !window_changed);
-        match client.read(&loc, timeout, send_vals) {
+        let read = client.read(&loc, timeout, send_vals);
+        failed[i] = match &read {
+            Err(e) if e.auth => failed[i].saturating_add(1),
+            _ => 0,
+        };
+        due[i] = Some(Instant::now() + next_read(AWAY_EVERY, read.is_err(), failed[i]));
+        match read {
             Ok(Fetched::Modified { text, validators }) => {
                 let feed = ical::parse_unfolded_away(&text, &af.titles);
                 drop(text);
@@ -518,7 +616,6 @@ fn fetch_away_feeds(
                 merged.extend(prev_events[i].iter().cloned());
             }
             Err(e) => {
-                all_ok = false;
                 eprintln!("timetable: away feed {} fetch failed: {e}", i + 1);
                 let w = vec![format!("away feed {}: {}", i + 1, e.message)];
                 warnings.extend(w.iter().cloned());
@@ -539,11 +636,8 @@ fn fetch_away_feeds(
             let old = std::mem::replace(&mut st.away_feeds, feeds);
             st.away_events = prev_events;
             st.away_warnings = prev_warnings;
-            if all_ok {
-                st.away_fetched_at = Some(Instant::now());
-            } else {
-                st.away_fetched_at = None;
-            }
+            st.away_due = due;
+            st.away_failed = failed;
             old
         } else {
             vec![]
@@ -574,11 +668,11 @@ fn fetch_once(d: &Shared, client: &mut Client) {
     };
     let src = fetch::source(&cfg);
     let ticked_at = d.ticked();
-    let finish = |st: &mut State, board_changed: bool| {
+    // The drawer hears of every read, changed or not: it says how long ago
+    // the last one was.
+    let finish = |st: &mut State| {
         st.attempted_at = Some(now());
-        if board_changed {
-            st.board_dirty = true;
-        }
+        st.board_dirty = true;
         refresh(st, ticked_at);
     };
     if src == Source::None {
@@ -598,14 +692,17 @@ fn fetch_once(d: &Shared, client: &mut Client) {
             st.location = None;
             st.validators = None;
             st.last_window = None;
+            st.window = None;
+            st.revision += 1;
             st.away_locations.clear();
             st.away_validators.clear();
             st.away_feeds.clear();
             st.away_events.clear();
             st.away_warnings.clear();
-            st.away_fetched_at = None;
+            st.away_due.clear();
+            st.away_failed.clear();
             st.backoff = 0;
-            finish(&mut st, true);
+            finish(&mut st);
             old
         };
         drop(old_feed);
@@ -633,7 +730,7 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                 }
                 st.error = Some(format!("{e:#}"));
                 st.backoff = st.backoff.saturating_add(1);
-                finish(&mut st, true);
+                finish(&mut st);
                 drop(st);
                 wake_ticker(d);
                 return;
@@ -657,7 +754,7 @@ fn fetch_once(d: &Shared, client: &mut Client) {
             let mut x = expand::expand_with(&feed, zone, from, to, &cfg.calendar.away);
             agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
             let primary_warnings = expand::warnings(&feed, &x);
-            let (_, away_events, away_warnings) =
+            let (away_changed, away_events, away_warnings) =
                 fetch_away_feeds(d, client, &cfg, zone, from, to, timeout, window_changed);
             if !away_events.is_empty() {
                 x.events.extend(away_events);
@@ -701,7 +798,7 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                 st.events != x.events || st.cache_saved_at.is_none_or(|t| at - t >= CACHE_MAX_AGE)
             };
             if should_save {
-                save_cache(at, &x.events);
+                save_cache(at, (from, to), &cfg, &x.events);
             }
             let feed = Arc::new(feed);
             let old_feed = {
@@ -709,6 +806,14 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                 if !same_calendar(&st, &cfg) {
                     return;
                 }
+                if away_changed
+                    || st.events != x.events
+                    || st.warnings != warnings
+                    || st.feed.as_ref() != Some(&feed)
+                {
+                    st.revision += 1;
+                }
+                st.reads += 1;
                 st.events = x.events;
                 st.calendar = owner;
                 st.google = google;
@@ -717,6 +822,7 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                 let old = st.feed.replace(feed);
                 st.validators = Some(next_vals);
                 st.last_window = Some((from, to));
+                st.window = st.last_window;
                 st.fetched_at = Some(at);
                 if should_save {
                     st.cache_saved_at = Some(at);
@@ -733,7 +839,7 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                 }
                 d.focus_active
                     .store(st.focus.is_some_and(|f| f.running(n)), Ordering::Release);
-                finish(&mut st, true);
+                finish(&mut st);
                 old
             };
             drop(old_feed);
@@ -769,22 +875,22 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                             || st.cache_saved_at.is_none_or(|t| at - t >= CACHE_MAX_AGE)
                     };
                     if should_save {
-                        save_cache(at, &x.events);
+                        save_cache(at, (from, to), &cfg, &x.events);
                     }
                     let mut st = d.lock();
                     if !same_calendar(&st, &cfg) {
                         return;
                     }
-                    let mut focus_changed = false;
-                    let board_changed = st.events != x.events
-                        || st.warnings != warnings
-                        || st.error.is_some()
-                        || st.cached;
+                    if away_changed || st.events != x.events || st.warnings != warnings {
+                        st.revision += 1;
+                    }
+                    st.unchanged += 1;
                     st.events = x.events;
                     st.primary_warnings = primary_warnings;
                     st.warnings = warnings;
                     st.validators = Some(next_vals);
                     st.last_window = Some((from, to));
+                    st.window = st.last_window;
                     st.fetched_at = Some(at);
                     if should_save {
                         st.cache_saved_at = Some(at);
@@ -796,13 +902,12 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                         let c = agenda::clamp_focus(f, &st.events, n, st.quiet, &st.cfg);
                         if c != f {
                             st.focus = Some(c);
-                            focus_changed = true;
                             let _ = st.disk.send(Save::Focus(Some(c)));
                         }
                     }
                     d.focus_active
                         .store(st.focus.is_some_and(|f| f.running(n)), Ordering::Release);
-                    finish(&mut st, board_changed || focus_changed);
+                    finish(&mut st);
                     drop(st);
                     wake_ticker(d);
                     return;
@@ -818,14 +923,17 @@ fn fetch_once(d: &Shared, client: &mut Client) {
                     .then(|| st.events.clone())
             };
             if let Some(events) = stale_cache {
-                save_cache(at, &events);
+                save_cache(at, (from, to), &cfg, &events);
             }
             let mut st = d.lock();
             if !same_calendar(&st, &cfg) {
                 return;
             }
             let warnings = combine_warnings(&st.primary_warnings, &away_warnings);
-            let board_changed = st.warnings != warnings || st.error.is_some() || st.cached;
+            if st.warnings != warnings {
+                st.revision += 1;
+            }
+            st.unchanged += 1;
             st.warnings = warnings;
             st.validators = Some(next_vals);
             st.fetched_at = Some(at);
@@ -835,7 +943,7 @@ fn fetch_once(d: &Shared, client: &mut Client) {
             st.error = None;
             st.backoff = 0;
             st.cached = false;
-            finish(&mut st, board_changed);
+            finish(&mut st);
             drop(st);
             wake_ticker(d);
         }
@@ -854,7 +962,7 @@ fn fetch_once(d: &Shared, client: &mut Client) {
             } else {
                 st.backoff = 0;
             }
-            finish(&mut st, true);
+            finish(&mut st);
             drop(st);
             wake_ticker(d);
         }
@@ -874,6 +982,32 @@ fn next_read(refresh: u64, failing: bool, backoff: u32) -> Duration {
     }
 }
 
+/// Minutes between reads that work. A Google feed is sent whole every time
+/// (it answers no conditional request), so `calendar.refresh` holds only when
+/// an answer can matter: during the day on weekdays, around a meeting and
+/// while the drawer is open. Nights, weekends and quiet time wait longer. A
+/// local file costs nothing to read.
+fn read_every(cfg: &Config, events: &[Event], quiet: Quiet, watched: bool, n: i64) -> u64 {
+    let refresh = cfg.calendar.refresh.max(1);
+    let remote = !matches!(fetch::source(cfg), Source::None | Source::File);
+    if !remote || watched || refresh >= IDLE_EVERY {
+        return refresh;
+    }
+    if agenda::quiet_now(events, n, quiet).is_some() {
+        return IDLE_EVERY;
+    }
+    let near = |e: &Event| e.meeting() && e.start - n < NEAR && n < e.end;
+    let zone = cfg.local_zone();
+    let today = expand::local_date(n, zone);
+    let (start, end) = agenda::day_span(today, cfg, zone);
+    let weekday = !matches!(today.weekday(), Weekday::Sat | Weekday::Sun);
+    if (weekday && (start - 3600..end).contains(&n)) || events.iter().any(near) {
+        refresh
+    } else {
+        IDLE_EVERY
+    }
+}
+
 fn fetcher(d: Shared) {
     let initial_timeout = Duration::from_secs(d.lock().cfg.calendar.timeout.max(5));
     let mut client = Client::new(initial_timeout);
@@ -887,16 +1021,24 @@ fn fetcher(d: Shared) {
             st.board_dirty = true;
             refresh(&mut st, d.ticked());
         }
-        let every = next_read(st.cfg.calendar.refresh, st.error.is_some(), st.backoff);
-        let deadline = Instant::now() + every;
+        // By the wall clock, looked at every minute: what is near changes
+        // while this waits, and so does the time over a suspend.
+        let since = now();
         while !st.fetch_now {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let every = match st.error {
+                Some(_) => next_read(st.cfg.calendar.refresh, true, st.backoff),
+                None => Duration::from_secs(
+                    read_every(&st.cfg, &st.events, st.quiet, st.visible, now_secs()) * 60,
+                ),
+            };
+            let waited = now() - since;
+            let left = every.as_secs_f64() - waited;
+            if waited < 0.0 || left <= 0.0 {
                 break;
             }
             st = d
                 .fetch
-                .wait_timeout(st, left)
+                .wait_timeout(st, Duration::from_secs_f64(left.min(60.0)))
                 .map(|(g, _)| g)
                 .unwrap_or_else(|e| e.into_inner().0);
         }
@@ -944,6 +1086,7 @@ fn housekeeping(d: &Shared, st: &mut State) {
                     None => format!("{} min of focus", (f.end - f.start) / 60),
                 },
                 None,
+                None,
                 d,
             );
         }
@@ -974,12 +1117,13 @@ fn housekeeping(d: &Shared, st: &mut State) {
             }
             let summary = format!("{} in {} min", e.title_or_default(), r.minutes);
             let join = e.link.as_ref().map(|_| e.key());
-            act_notify(&summary, &body, join, d);
+            act_notify(&summary, &body, join, Some(r.key.clone()), d);
         }
         if due.len() > MAX_DUE {
             act_notify(
                 &format!("{} more starting soon", due.len() - MAX_DUE),
                 "`timetable agenda` lists them",
+                None,
                 None,
                 d,
             );
@@ -989,16 +1133,40 @@ fn housekeeping(d: &Shared, st: &mut State) {
     }
 }
 
-/// A notification; with a key, its Join button joins that event.
-fn act_notify(summary: &str, body: &str, join_key: Option<String>, d: &Shared) {
+/// A notification; with a key, its Join button joins that event. One for a
+/// reminder that nothing could show (no notification service yet, early in a
+/// login) is forgotten again, so the ticker sends it anew while it is due.
+fn act_notify(
+    summary: &str,
+    body: &str,
+    join_key: Option<String>,
+    reminder: Option<String>,
+    d: &Shared,
+) {
     let action = join_key.map(|key| {
         let d = d.clone();
         let f: crate::act::OnAction = Box::new(move || {
-            let _ = do_join(&d, Some(&key), false);
+            if let Err(e) = do_join(&d, Some(&key), false) {
+                eprintln!("timetable: the Join button: {e}");
+                act_notify("Could not join", &e, None, None, &d);
+            }
         });
         ("Join", f)
     });
-    crate::act::notify(summary, body, action);
+    let failed = reminder.map(|key| {
+        let d = d.clone();
+        let f: crate::act::OnAction = Box::new(move || {
+            std::thread::sleep(REMIND_AGAIN);
+            d.lock().reminded.remove(&key);
+            wake_ticker(&d);
+        });
+        f
+    });
+    crate::act::notify(summary, body, action, failed);
+}
+
+fn localtime() -> Option<PathBuf> {
+    std::fs::read_link("/etc/localtime").ok()
 }
 
 /// The config file as last seen, watched by the ticker.
@@ -1008,6 +1176,11 @@ struct Watch {
     /// The file was not there on the last look. One replaced by removing
     /// and writing it is gone for a moment.
     missing: bool,
+    /// Where `/etc/localtime` points, and whether that just changed.
+    localtime: Option<PathBuf>,
+    zone_moved: bool,
+    /// Since when nothing has used this daemon.
+    unused: Option<Instant>,
     /// The socket this daemon bound.
     socket: Option<(u64, u64)>,
     /// Next clock boundary when housekeeping and refresh must run.
@@ -1021,6 +1194,9 @@ impl Watch {
             return None;
         }
         self.at = Instant::now();
+        let link = localtime();
+        self.zone_moved = link != self.localtime;
+        self.localtime = link;
         let m = config_mtime();
         if m == self.mtime {
             self.missing = false;
@@ -1062,6 +1238,7 @@ fn tick(d: &Shared, watch: &mut Watch) {
     }
     // Files are looked at without the lock.
     let change = watch.look();
+    let zone_moved = std::mem::take(&mut watch.zone_moved);
     if watch.socket.is_some() && timetable_core::transport::socket_identity() != watch.socket {
         eprintln!("timetable: the socket is gone; stopping so the bar starts a new daemon");
         std::process::exit(1);
@@ -1071,30 +1248,25 @@ fn tick(d: &Shared, watch: &mut Watch) {
     let dirty = d.tick_dirty.swap(false, Ordering::AcqRel);
     let focus = d.focus_active.load(Ordering::Acquire);
     let clock_due = now_f >= watch.next_clock;
-    if change.is_none() && !dirty && !focus && !clock_due {
+    if change.is_none() && !zone_moved && !dirty && !focus && !clock_due {
         return;
     }
     let mut st = d.lock();
     match change {
         Some(Ok(cfg)) => {
             let source_changed =
-                cfg.calendar != st.cfg.calendar || cfg.clock.zone != st.cfg.clock.zone;
+                cfg.calendar != st.cfg.calendar || cfg.local_zone() != st.cfg.local_zone();
+            let away_changed = cfg.calendar.away_feeds != st.cfg.calendar.away_feeds;
             st.cfg = cfg;
             st.cfg_error = None;
             st.board_dirty = true;
             if source_changed {
-                st.location = None;
-                st.validators = None;
-                st.last_window = None;
-                st.away_locations.clear();
-                st.away_validators.clear();
-                st.away_feeds.clear();
-                st.away_events.clear();
-                st.away_warnings.clear();
-                st.away_fetched_at = None;
-                st.backoff = 0;
-                st.fetch_now = true;
-                d.fetch.notify_all();
+                read_anew(d, &mut st);
+                if away_changed {
+                    st.away_feeds.clear();
+                    st.away_events.clear();
+                    st.away_warnings.clear();
+                }
             }
         }
         Some(Err(e)) => {
@@ -1104,6 +1276,23 @@ fn tick(d: &Shared, watch: &mut Watch) {
         }
         None => {}
     }
+    // Every day starts at another moment, and all-day events with it.
+    if zone_moved && st.cfg.recheck_zone() {
+        eprintln!("timetable: the system zone is now {}", st.cfg.local_zone());
+        st.board_dirty = true;
+        read_anew(d, &mut st);
+    }
+    let used = fetch::source(&st.cfg) != Source::None
+        || !st.bars.is_empty()
+        || !st.boards.is_empty()
+        || st.focus.is_some();
+    if used {
+        watch.unused = None;
+    } else if watch.unused.get_or_insert_with(Instant::now).elapsed() > UNUSED {
+        eprintln!("timetable: no calendar and nothing connected; stopping");
+        // Not a failure, and not for the systemd unit to bring back.
+        std::process::exit(timetable_core::transport::ALREADY_RUNNING);
+    }
     housekeeping(d, &mut st);
     let focus_now = st.focus.is_some_and(|f| f.running(now_f as i64));
     d.focus_active.store(focus_now, Ordering::Release);
@@ -1112,6 +1301,21 @@ fn tick(d: &Shared, watch: &mut Watch) {
     if clock_due || dirty || focus_now {
         watch.next_clock = ((now_f / next_step).floor() + 1.0) * next_step + 0.02;
     }
+}
+
+/// Reads every calendar from the start: its address asked for again, nothing
+/// taken as unchanged.
+fn read_anew(d: &Shared, st: &mut State) {
+    st.location = None;
+    st.validators = None;
+    st.last_window = None;
+    st.away_locations.clear();
+    st.away_validators.clear();
+    st.away_due.clear();
+    st.away_failed.clear();
+    st.backoff = 0;
+    st.fetch_now = true;
+    d.fetch.notify_all();
 }
 
 fn ticker(d: Shared, mut watch: Watch) {
@@ -1138,6 +1342,7 @@ fn spawn_board() -> Result<std::process::Child, String> {
         .unwrap_or_else(|| "timetable-board".into());
     let mut cmd = std::process::Command::new(&bin);
     cmd.stdin(std::process::Stdio::null());
+    paths::rotate_log(&paths::board_log(), paths::MAX_LOG_BYTES);
     if let Ok(f) = paths::open_log(&paths::board_log()) {
         if let Ok(f2) = f.try_clone() {
             cmd.stdout(f).stderr(f2);
@@ -1245,6 +1450,9 @@ fn do_join(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, Strin
             if agenda::quiet_now(&st.events, n, st.quiet).is_some() {
                 return Err("calendar is quiet; run `timetable quiet off` to resume".into());
             }
+            if st.fetched_at.is_none() && fetch::source(&st.cfg) != Source::None {
+                return Err("the calendar was not read yet; see `timetable status`".into());
+            }
             let zone = st.cfg.local_zone();
             let t = agenda::join_target(&st.events, n, &st.joined, &st.cfg, zone);
             Ok(t?.clone())
@@ -1267,6 +1475,7 @@ fn do_join(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, Strin
     let done = crate::act::join(&cfg, &e).map_err(|e| format!("{e:#}"))?;
     let mut st = d.lock();
     mark_joined(&mut st.joined, e.key(), now_secs());
+    let _ = st.disk.send(Save::Joined(st.joined.clone()));
     st.board_dirty = true;
     refresh(&mut st, d.ticked());
     Ok(done)
@@ -1316,18 +1525,24 @@ fn close_drawer(d: &Shared) {
         }
         st.visible
     };
-    if open {
-        std::thread::sleep(Duration::from_millis(450));
+    // An older drawer does not say when it is gone.
+    let by = Instant::now() + Duration::from_millis(450);
+    while open && d.lock().on_screen && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
-/// Adds a joined event's key and forgets those that started over a day ago.
-fn mark_joined(joined: &mut Vec<String>, key: String, now: i64) {
+fn forget_joined(joined: &mut Vec<String>, now: i64) {
     joined.retain(|k| {
         k.rsplit_once('@')
             .and_then(|(_, s)| s.parse::<i64>().ok())
             .is_some_and(|s| s > now - 86400)
     });
+}
+
+/// Adds a joined event's key and forgets those that started over a day ago.
+fn mark_joined(joined: &mut Vec<String>, key: String, now: i64) {
+    forget_joined(joined, now);
     if !joined.contains(&key) {
         joined.push(key);
         joined.sort();
@@ -1388,6 +1603,16 @@ fn focus(d: &Shared, action: FocusAction) -> Reply {
     reply
 }
 
+/// What a toggle turns quiet to: on, off, or back to the calendar's say
+/// (`None`). While an away event is overridden the toggle takes that back,
+/// and does not mute with no end.
+fn toggled(quiet: Quiet, quiet_now: bool) -> Option<bool> {
+    match quiet {
+        Quiet::Override { .. } => None,
+        _ => Some(!quiet_now),
+    }
+}
+
 fn quiet(d: &Shared, action: QuietAction, until: Option<i64>) -> Reply {
     let mut st = d.lock();
     let n = now_secs();
@@ -1397,7 +1622,10 @@ fn quiet(d: &Shared, action: QuietAction, until: Option<i64>) -> Reply {
         QuietAction::On => Some(true),
         QuietAction::Off => Some(false),
         QuietAction::Auto => None,
-        QuietAction::Toggle => Some(agenda::quiet_now(&st.events, n, st.quiet).is_none()),
+        QuietAction::Toggle => toggled(
+            st.quiet,
+            agenda::quiet_now(&st.events, n, st.quiet).is_some(),
+        ),
     };
     let (next, message) = match enable {
         Some(true) => {
@@ -1459,7 +1687,10 @@ fn range(d: &Shared, from: i64, to: i64) -> Reply {
         let held = match st.feed {
             Some(_) => vec![],
             // Before the first read (started from the cache): what the
-            // agenda has.
+            // agenda has, and only for the days it covers.
+            None if !st.window.is_some_and(|w| w.0 <= from && to <= w.1) => {
+                return Reply::err("those days were not read yet");
+            }
             None => st
                 .events
                 .iter()
@@ -1550,6 +1781,7 @@ fn subscribe(d: &Shared, kind: SubKind, stream: Stream, mut reader: BufReader<St
     st.boards.retain(|s| s.id != id);
     if st.boards.is_empty() {
         st.visible = false;
+        st.on_screen = false;
     }
 }
 
@@ -1589,7 +1821,20 @@ fn handle(d: Shared, stream: Stream) {
             }
             Request::Toggle { anchor, view } => open_board(&d, BoardEvent::Toggle { anchor, view }),
             Request::Show { anchor, view } => open_board(&d, BoardEvent::Show { anchor, view }),
-            Request::Range { from, to } => range(&d, from, to),
+            Request::Range { from, to } => {
+                let reply = range(&d, from, to);
+                let sent = send_line(
+                    &mut writer,
+                    &serde_json::to_string(&reply).unwrap_or_default(),
+                );
+                // A month of a busy calendar is megabytes; give them back.
+                drop(reply);
+                trim_memory();
+                if !sent {
+                    return;
+                }
+                continue;
+            }
             Request::Hide => {
                 let mut st = d.lock();
                 st.pending = None;
@@ -1597,7 +1842,18 @@ fn handle(d: Shared, stream: Stream) {
                 Reply::ok()
             }
             Request::BoardVisible { visible } => {
-                d.lock().visible = visible;
+                let mut st = d.lock();
+                st.visible = visible;
+                if visible {
+                    st.on_screen = true;
+                    // It is looked at: what is old is read again.
+                    d.fetch.notify_all();
+                }
+                Reply::ok()
+            }
+            Request::BoardHidden => {
+                let mut st = d.lock();
+                st.on_screen = st.visible;
                 Reply::ok()
             }
             Request::Join { key, dry_run } => match do_join(&d, key.as_deref(), dry_run) {
@@ -1623,7 +1879,8 @@ fn handle(d: Shared, stream: Stream) {
                 st.validators = None;
                 st.away_locations.clear();
                 st.away_validators.clear();
-                st.away_fetched_at = None;
+                st.away_due.clear();
+                st.away_failed.clear();
                 st.backoff = 0;
                 d.fetch.notify_all();
                 Reply::ok()
@@ -1670,7 +1927,13 @@ pub fn run() -> Result<i32> {
             info.location().map(|l| l.to_string()).unwrap_or_default()
         );
     }));
-    let listener = Listener::bind()?;
+    let listener = match Listener::bind() {
+        Err(e) if e.is::<timetable_core::transport::AlreadyRunning>() => {
+            eprintln!("timetable: {e}");
+            return Ok(timetable_core::transport::ALREADY_RUNNING);
+        }
+        l => l?,
+    };
     paths::rotate_log(&paths::daemon_log(), paths::MAX_LOG_BYTES);
     let socket = timetable_core::transport::socket_identity();
     let mtime = config_mtime();
@@ -1680,7 +1943,12 @@ pub fn run() -> Result<i32> {
         format!("using the defaults: {e}")
     });
     let n = now_secs();
-    let cache = load_cache().filter(|c| n - (c.fetched_at as i64) < 7 * 86400);
+    let cache = load_cache().filter(|c| {
+        n - (c.fetched_at as i64) < 7 * 86400
+            && c.calendar
+                .as_ref()
+                .is_none_or(|id| *id == calendar_id(&cfg))
+    });
     let focus = load_focus().filter(|f| f.running(n));
     if focus.is_none() {
         save_focus(None);
@@ -1706,16 +1974,21 @@ pub fn run() -> Result<i32> {
         location: None,
         validators: None,
         last_window: None,
+        window: None,
+        revision: 1,
+        reads: 0,
+        unchanged: 0,
         away_locations: vec![],
         away_validators: vec![],
         away_feeds: vec![],
         away_events: vec![],
         away_warnings: vec![],
-        away_fetched_at: None,
+        away_due: vec![],
+        away_failed: vec![],
         focus,
         quiet,
         reminded: load_reminded(),
-        joined: vec![],
+        joined: load_joined(n),
         calendar: None,
         feed: None,
         google: false,
@@ -1733,8 +2006,19 @@ pub fn run() -> Result<i32> {
         pending: None,
         board_started: None,
         visible: false,
+        on_screen: false,
     };
     if let (Some(c), true) = (cache, has_source) {
+        st.window = Some(c.window.unwrap_or_else(|| {
+            let cal = &st.cfg.calendar;
+            expand::window(
+                c.fetched_at as i64,
+                st.cfg.local_zone(),
+                cal.past_days,
+                cal.future_days,
+            )
+        }));
+        st.away_events = away_from_cache(&c.events, st.cfg.calendar.away_feeds.len());
         st.events = c.events;
         st.fetched_at = Some(c.fetched_at);
         st.cache_saved_at = Some(c.fetched_at);
@@ -1760,6 +2044,9 @@ pub fn run() -> Result<i32> {
             at: Instant::now(),
             mtime,
             missing: false,
+            localtime: localtime(),
+            zone_moved: false,
+            unused: None,
             socket,
             next_clock: 0.0,
         };
@@ -1795,6 +2082,46 @@ mod tests {
     }
 
     #[test]
+    fn reads_are_far_apart_only_while_nothing_is_near() {
+        let cfg = Config::parse(
+            "[calendar]\nurl = \"https://example.com/x.ics\"\n[clock]\nzone = \"UTC\"",
+        )
+        .unwrap();
+        let at = |s: &str| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        };
+        let every = |n: &str, events: &[Event], quiet, watched| {
+            read_every(&cfg, events, quiet, watched, at(n))
+        };
+        // A Tuesday's day, its night, and a Saturday.
+        assert_eq!(every("2026-11-10 10:00", &[], Quiet::Auto, false), 5);
+        assert_eq!(every("2026-11-10 07:10", &[], Quiet::Auto, false), 5);
+        assert_eq!(every("2026-11-10 02:00", &[], Quiet::Auto, false), 30);
+        assert_eq!(every("2026-11-14 10:00", &[], Quiet::Auto, false), 30);
+        let muted = Quiet::On { until: None };
+        assert_eq!(every("2026-11-10 10:00", &[], muted, false), 30);
+        assert_eq!(every("2026-11-10 02:00", &[], Quiet::Auto, true), 5);
+        let call = [Event {
+            start: at("2026-11-10 21:00"),
+            end: at("2026-11-10 22:00"),
+            ..Default::default()
+        }];
+        assert_eq!(every("2026-11-10 18:30", &call, Quiet::Auto, false), 30);
+        assert_eq!(every("2026-11-10 19:30", &call, Quiet::Auto, false), 5);
+        assert_eq!(every("2026-11-10 21:30", &call, Quiet::Auto, false), 5);
+        assert_eq!(every("2026-11-10 22:30", &call, Quiet::Auto, false), 30);
+        // A file on this machine costs nothing.
+        let file = Config::parse("[calendar]\nfile = \"x.ics\"").unwrap();
+        assert_eq!(
+            read_every(&file, &[], Quiet::Auto, false, at("2026-11-14 02:00")),
+            5
+        );
+    }
+
+    #[test]
     fn reads_back_off_while_the_address_fails() {
         let mins = |failing, n| next_read(5, failing, n).as_secs() / 60;
         assert_eq!(mins(false, 0), 5);
@@ -1815,6 +2142,35 @@ mod tests {
         }
         assert!(subs.is_empty());
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn another_calendar_does_not_get_this_ones_cache() {
+        let cfg = |t: &str| Config::parse(t).unwrap();
+        let a = cfg("[calendar]\nfile = \"a.ics\"");
+        let b = cfg("[calendar]\nfile = \"b.ics\"");
+        let slower = cfg("[calendar]\nfile = \"a.ics\"\nrefresh = 9");
+        assert_ne!(calendar_id(&a), calendar_id(&b));
+        assert_eq!(calendar_id(&a), calendar_id(&slower));
+        assert!(!calendar_id(&a).contains("a.ics"));
+    }
+
+    #[test]
+    fn away_events_come_back_from_the_cache_by_feed() {
+        let ev = |uid: &str| Event {
+            uid: uid.into(),
+            ..Default::default()
+        };
+        let all = [ev("m"), ev("away-0:x"), ev("away-1:y"), ev("away-10:z")];
+        let got = away_from_cache(&all, 2);
+        assert_eq!(got, vec![vec![ev("away-0:x")], vec![ev("away-1:y")]]);
+    }
+
+    #[test]
+    fn a_second_toggle_takes_an_override_back() {
+        assert_eq!(toggled(Quiet::Auto, true), Some(false));
+        assert_eq!(toggled(Quiet::Override { until: 9 }, false), None);
+        assert_eq!(toggled(Quiet::Auto, false), Some(true));
     }
 
     #[test]

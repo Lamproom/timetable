@@ -217,6 +217,19 @@ pub struct Snapshot {
     /// When the read going on now started.
     #[serde(default)]
     pub fetching_since: Option<f64>,
+    /// The span the events cover, `[from, to)`. A day outside it was not
+    /// read, whatever the list says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<(i64, i64)>,
+    /// Counts the reads that changed anything; 0 from an older daemon.
+    #[serde(default)]
+    pub revision: u64,
+    /// Reads since the daemon started: whole downloads, and the ones the
+    /// server answered with "not modified".
+    #[serde(default)]
+    pub reads: u64,
+    #[serde(default)]
+    pub unchanged: u64,
     /// When the daemon's clock last ticked; it does at least every few
     /// seconds.
     #[serde(default)]
@@ -227,5 +240,11 @@ impl Snapshot {
     /// Whether there is any calendar to show.
     pub fn has_calendar(&self) -> bool {
         self.fetched_at.is_some()
+    }
+
+    /// Whether the events cover all of `from` to `to`. An older daemon does
+    /// not say, and is taken at its word.
+    pub fn covers(&self, from: i64, to: i64) -> bool {
+        self.has_calendar() && self.window.is_none_or(|w| w.0 <= from && to <= w.1)
     }
 }

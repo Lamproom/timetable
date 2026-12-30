@@ -4,6 +4,7 @@
 
 use anyhow::{anyhow, Result};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use timetable_core::config::Config;
 use timetable_core::links;
 use timetable_core::model::Event;
@@ -20,15 +21,48 @@ pub fn dispatch_for(template: &str, workspace: &str) -> String {
     template.replace("{workspace}", &value)
 }
 
-/// Runs a command detached, in its own session, and reaps it.
-fn spawn_detached(mut cmd: Command) -> Result<()> {
+/// How long an opener has to fail before it is taken to have worked. One
+/// that is missing or refuses its options is done in a few milliseconds; a
+/// browser either hands the link over and exits 0, or stays.
+const OPENER_GRACE: Duration = Duration::from_millis(300);
+
+/// Runs a command detached, in its own session, and reaps it. One that fails
+/// within `grace` is an error; one that fails later is logged.
+fn spawn_detached(mut cmd: Command, grace: Duration) -> Result<()> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     timetable_core::sys::detach(&mut cmd);
     let mut child = cmd.spawn()?;
-    std::thread::spawn(move || child.wait());
+    let until = Instant::now() + grace;
+    while Instant::now() < until {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(anyhow!("{}", ended(status)))
+            };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::spawn(move || {
+        if let Ok(status) = child.wait() {
+            if !status.success() {
+                eprintln!("timetable: the opener ended later: {}", ended(status));
+            }
+        }
+    });
     Ok(())
+}
+
+/// Never the command: the link is on it.
+fn ended(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(127) => "no such program".into(),
+        Some(126) => "it cannot be run".into(),
+        Some(c) => format!("exit status {c}"),
+        None => "stopped by a signal".into(),
+    }
 }
 
 /// Switches to `join.workspace` (when a supported compositor answers) and
@@ -68,7 +102,8 @@ pub fn join(cfg: &Config, e: &Event) -> Result<String> {
 /// Opens a link with `join.opener`, the browser (and profile) meetings
 /// open in.
 pub fn open(cfg: &Config, link: &str) -> Result<()> {
-    spawn_detached(opener_command(&cfg.join.opener, link)?)
+    spawn_detached(opener_command(&cfg.join.opener, link)?, OPENER_GRACE)
+        .map_err(|e| anyhow!("join.opener did not open the link: {e}"))
 }
 
 /// `sh -c '<opener> "$1"' timetable <link>`: the link stays one argument
@@ -98,14 +133,21 @@ fn opener_command(opener: &str, link: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Called when a notification's button is pressed.
+/// Called when a notification's button is pressed, or when it could not be
+/// shown.
 pub type OnAction = Box<dyn FnOnce() + Send>;
 
 /// A desktop notification over D-Bus (`org.freedesktop.Notifications`), with
 /// `notify-send` as a fallback when D-Bus is unavailable. With `action`, waits
 /// on a helper thread for the button and calls `on_action` when it is pressed.
+/// `failed` is called when neither could show it.
 #[cfg(target_os = "linux")]
-pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
+pub fn notify(
+    summary: &str,
+    body: &str,
+    action: Option<(&str, OnAction)>,
+    failed: Option<OnAction>,
+) {
     let summary = summary.to_string();
     let body = timetable_core::text::escape(body);
     let (action_label, on) = match action {
@@ -119,22 +161,15 @@ pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
                 eprintln!("timetable: D-Bus notify failed ({err}); trying notify-send");
                 let (mut cmd, on) =
                     notify_command(&summary, &body, action_label.as_deref(), fallback_on);
-                match on {
-                    Some(f) => {
-                        if let Ok(out) = cmd.stdout(Stdio::piped()).output() {
-                            if String::from_utf8_lossy(&out.stdout).trim() == "go" {
-                                f();
-                            }
-                        }
-                    }
-                    None => {
-                        let _ = cmd.stdout(Stdio::null()).status();
-                    }
-                }
+                send_notification(&mut cmd, on, failed);
             }
         },
     );
 }
+
+/// Timetable's own mark, which the packages install.
+#[cfg(target_os = "linux")]
+const ICON: &str = "lamproom-timetable";
 
 #[cfg(target_os = "linux")]
 type NotifyDbusArgs<'a> = (
@@ -163,7 +198,7 @@ fn notify_dbus_args<'a>(
     (
         "Timetable",
         0u32,
-        "x-office-calendar",
+        ICON,
         summary,
         escaped_body,
         actions,
@@ -411,25 +446,39 @@ fn notify_dbus(
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
-pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
+pub fn notify(
+    summary: &str,
+    body: &str,
+    action: Option<(&str, OnAction)>,
+    failed: Option<OnAction>,
+) {
     let escaped = timetable_core::text::escape(body);
     let (label, on) = match action {
         Some((l, f)) => (Some(l.to_string()), Some(f)),
         None => (None, None),
     };
     let (mut cmd, on) = notify_command(summary, &escaped, label.as_deref(), on);
-    std::thread::spawn(move || match on {
-        Some(f) => {
-            if let Ok(out) = cmd.stdout(Stdio::piped()).output() {
-                if String::from_utf8_lossy(&out.stdout).trim() == "go" {
-                    f();
-                }
+    std::thread::spawn(move || send_notification(&mut cmd, on, failed));
+}
+
+/// Runs `notify-send` to its end: with a button, that is when the
+/// notification closes.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn send_notification(cmd: &mut Command, on: Option<OnAction>, failed: Option<OnAction>) {
+    let why = match cmd.stdout(Stdio::piped()).output() {
+        Ok(out) if out.status.success() => {
+            if let (Some(f), "go") = (on, String::from_utf8_lossy(&out.stdout).trim()) {
+                f();
             }
+            return;
         }
-        None => {
-            let _ = cmd.stdout(Stdio::null()).status();
-        }
-    });
+        Ok(out) => ended(out.status),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("timetable: notify-send failed too ({why}); nothing was shown");
+    if let Some(f) = failed {
+        f();
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -441,7 +490,7 @@ fn notify_command(
 ) -> (Command, Option<OnAction>) {
     let mut cmd = Command::new("notify-send");
     cmd.arg("--app-name=Timetable")
-        .arg("--icon=x-office-calendar")
+        .arg("--icon=lamproom-timetable")
         .arg("--urgency=normal");
     let mut keep_on = None;
     if let Some(label) = action_label {
@@ -458,7 +507,12 @@ fn notify_command(
 /// bundle and no Objective-C build step, but it has no buttons: the action
 /// is left out (`timetable join` does the same).
 #[cfg(target_os = "macos")]
-pub fn notify(summary: &str, body: &str, _action: Option<(&str, OnAction)>) {
+pub fn notify(
+    summary: &str,
+    body: &str,
+    _action: Option<(&str, OnAction)>,
+    failed: Option<OnAction>,
+) {
     let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!(
         "display notification \"{}\" with title \"Timetable\" subtitle \"{}\"",
@@ -467,20 +521,38 @@ pub fn notify(summary: &str, body: &str, _action: Option<(&str, OnAction)>) {
     );
     let mut cmd = Command::new("osascript");
     cmd.arg("-e").arg(script);
-    let _ = spawn_detached(cmd);
+    std::thread::spawn(move || {
+        if let Err(e) = spawn_detached(cmd, Duration::from_secs(5)) {
+            eprintln!("timetable: osascript: {e}; nothing was shown");
+            if let Some(f) = failed {
+                f();
+            }
+        }
+    });
 }
 
 /// A Windows toast. It has no buttons here: the action is left out
 /// (`timetable join` does the same).
 #[cfg(windows)]
-pub fn notify(summary: &str, body: &str, _action: Option<(&str, OnAction)>) {
+pub fn notify(
+    summary: &str,
+    body: &str,
+    _action: Option<(&str, OnAction)>,
+    failed: Option<OnAction>,
+) {
     let (summary, body) = (summary.to_string(), body.to_string());
     std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new()
+        let shown = notify_rust::Notification::new()
             .appname("Timetable")
             .summary(&summary)
             .body(&body)
             .show();
+        if let Err(e) = shown {
+            eprintln!("timetable: toast: {e}; nothing was shown");
+            if let Some(f) = failed {
+                f();
+            }
+        }
     });
 }
 
@@ -508,10 +580,26 @@ mod tests {
     fn dbus_payload_sets_app_icon_and_actions() {
         let args = notify_dbus_args("Standup", "in 5m", Some("Join"));
         assert_eq!(args.0, "Timetable");
-        assert_eq!(args.2, "x-office-calendar");
+        assert_eq!(args.2, ICON);
         assert_eq!(args.3, "Standup");
         assert_eq!(args.4, "in 5m");
         assert_eq!(args.5, vec!["go", "Join"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_opener_that_fails_is_an_error() {
+        let run = |opener: &str| {
+            let cmd = opener_command(opener, "https://example.com/x").unwrap();
+            spawn_detached(cmd, Duration::from_secs(5))
+        };
+        assert!(run("true").is_ok());
+        let e = run("no-such-browser-here").unwrap_err().to_string();
+        assert_eq!(e, "no such program");
+        assert_eq!(run("false").unwrap_err().to_string(), "exit status 1");
+        // One that stays (a browser that was not running) has worked.
+        let stays = opener_command("sleep 2; true", "x").unwrap();
+        assert!(spawn_detached(stays, Duration::from_millis(50)).is_ok());
     }
 
     #[test]

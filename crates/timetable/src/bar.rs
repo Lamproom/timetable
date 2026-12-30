@@ -1,4 +1,4 @@
-//! The waybar line: what is next, then the clock. The first class is the
+//! The bar's line, for Gantry and waybar: what is next, then the clock. The first class is the
 //! state (`free`, `next`, `soon`, `now`, `in`, `own`, `focus`, `quiet`,
 //! `offline`); `away` joins `quiet` when triggered by a `calendar.away`
 //! event, `pulse` joins `now` for an animation, `stale` means the calendar
@@ -9,9 +9,10 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use timetable_core::agenda::{self, QuietReason, State};
 use timetable_core::config::Config;
+use timetable_core::expand::local_date;
 use timetable_core::links;
 use timetable_core::model::{Event, Quiet, Snapshot, Source};
-use timetable_core::protocol::BarLine;
+use timetable_core::protocol::{BarLine, Strip};
 use timetable_core::quiet;
 use timetable_core::text::{ago, countdown, ellipsize, escape, minutes};
 
@@ -42,9 +43,19 @@ fn clock(now: i64, cfg: &Config) -> String {
     escape(&out.replace(char::is_control, " "))
 }
 
-/// Whether the agenda is older than a few refreshes.
+/// Reads that work may be this far apart while nothing is near (the daemon's
+/// `read_every`), with a missed one allowed for.
+const IDLE_LIMIT: i64 = 45 * 60;
+
+/// Whether the agenda is older than a few refreshes. While reads work, the
+/// daemon may be waiting longer on purpose.
 pub fn stale(s: &Snapshot, cfg: &Config, now: i64) -> bool {
-    let limit = (cfg.calendar.refresh as i64 * 60 * STALE_REFRESHES).max(15 * 60);
+    let least = if s.error.is_some() {
+        15 * 60
+    } else {
+        IDLE_LIMIT
+    };
+    let limit = (cfg.calendar.refresh as i64 * 60 * STALE_REFRESHES).max(least);
     s.source != Source::None && s.fetched_at.is_some_and(|f| now - f as i64 > limit)
 }
 
@@ -164,7 +175,49 @@ pub fn line(s: &Snapshot, cfg: &Config, now: i64) -> BarLine {
         class,
         alt: st.state.as_str().into(),
         tooltip: escape(&tooltip(s, cfg, now)),
+        strip: strip(s, &st, cfg, now),
     }
+}
+
+/// Today's working hours, for a bar that draws them: the meetings, the next
+/// one, a focus block and now. Nothing when today was not read: an empty
+/// strip would say it is free.
+fn strip(s: &Snapshot, st: &agenda::Status, cfg: &Config, now: i64) -> Option<Strip> {
+    let zone = cfg.local_zone();
+    let today = local_date(now, zone);
+    let (from, to) = agenda::day_span(today, cfg, zone);
+    if s.source == Source::None || to <= from || !s.covers(from, to) {
+        return None;
+    }
+    // Short: the line is sent every minute.
+    let f = |t: i64| {
+        let x = (t - from) as f64 / (to - from) as f64;
+        (x.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
+    };
+    let span = |a: i64, b: i64| (a < to && b > from).then(|| [f(a), f(b)]);
+    let mut events: Vec<[f64; 2]> = vec![];
+    for e in agenda::on_day(&s.events, today, zone) {
+        let Some(x) = span(e.start, e.end).filter(|_| e.meeting()) else {
+            continue;
+        };
+        match events.last_mut() {
+            Some(last) if x[0] <= last[1] => last[1] = last[1].max(x[1]),
+            _ => events.push(x),
+        }
+    }
+    let next = match st.state {
+        State::Next | State::Soon | State::Now => st.event.as_ref(),
+        _ => None,
+    };
+    Some(Strip {
+        now: f(now),
+        events,
+        next: next.and_then(|e| span(e.start, e.end)),
+        focus: s
+            .focus
+            .filter(|b| b.running(now))
+            .and_then(|b| span(b.start, b.end)),
+    })
 }
 
 /// `09:30  Standup · Zoom`.
@@ -202,22 +255,19 @@ pub fn zones_line(cfg: &Config, now: i64) -> String {
 }
 
 /// Where the calendar stands, for the tooltip, the drawer and status.
-pub fn freshness(s: &Snapshot, cfg: &Config, now: i64) -> String {
-    freshness_at(s, cfg, now, now)
+pub fn freshness(s: &Snapshot, now: i64) -> String {
+    freshness_at(s, now)
 }
 
-fn freshness_at(s: &Snapshot, cfg: &Config, now: i64, age_now: i64) -> String {
+fn freshness_at(s: &Snapshot, now: i64) -> String {
     match (s.source, s.fetched_at, &s.error) {
         (Source::None, _, _) => "no calendar configured".into(),
         (_, None, Some(e)) => format!("calendar unreachable: {e}"),
         (_, None, None) => "reading the calendar".into(),
-        (_, Some(f), Some(e)) if stale(s, cfg, now) || s.cached => {
-            format!(
-                "refreshed {} \u{b7} now failing: {e}",
-                ago(age_now - f as i64)
-            )
+        (_, Some(f), Some(e)) => {
+            format!("refreshed {} \u{b7} now failing: {e}", ago(now - f as i64))
         }
-        (_, Some(f), _) => format!("refreshed {}", ago(age_now - f as i64)),
+        (_, Some(f), None) => format!("refreshed {}", ago(now - f as i64)),
     }
 }
 
@@ -230,6 +280,8 @@ pub fn tooltip(s: &Snapshot, cfg: &Config, now: i64) -> String {
         "{} \u{b7} {}",
         local(now, zone).format("%a %b %-d"),
         match timed {
+            _ if s.source != Source::None && !s.has_calendar() =>
+                "calendar not read yet".to_string(),
             0 => "nothing left today".to_string(),
             1 => "1 left today".to_string(),
             n => format!("{n} left today"),
@@ -268,7 +320,7 @@ pub fn tooltip(s: &Snapshot, cfg: &Config, now: i64) -> String {
     }
     out.push(String::new());
     out.push(zones_line(cfg, now));
-    out.push(freshness_at(s, cfg, now, now.div_euclid(60) * 60));
+    out.push(freshness_at(s, now.div_euclid(60) * 60));
     if !s.warnings.is_empty() {
         out.push("Not everything could be read; see `timetable doctor`".into());
     }
@@ -285,6 +337,7 @@ pub fn offline(cfg: &Config, now: i64) -> BarLine {
         class: vec!["offline".into()],
         alt: "offline".into(),
         tooltip: "Timetable daemon is not running".into(),
+        strip: None,
     }
 }
 
@@ -423,6 +476,50 @@ mod tests {
         let l = line(&Snapshot::default(), &c, at("12:53"));
         assert_eq!(l.text, "Tue Nov 10  12:53");
         assert_eq!(l.class, vec!["free"]);
+    }
+
+    #[test]
+    fn a_failing_read_is_never_hidden() {
+        let c = cfg();
+        let mut s = snap();
+        s.error = Some("no answer within 60 s".into());
+        // Five minutes old: the bar stays calm, the words do not.
+        let l = line(&s, &c, at("12:53"));
+        assert_eq!(l.class, vec!["soon"]);
+        assert!(l
+            .tooltip
+            .ends_with("refreshed 5 min ago · now failing: no answer within 60 s"));
+        assert!(line(&s, &c, at("13:04")).class.contains(&"stale".into()));
+        // Nothing read is not "nothing left".
+        s.fetched_at = None;
+        assert!(tooltip(&s, &c, at("12:53")).starts_with("Tue Nov 10 · calendar not read yet"));
+    }
+
+    #[test]
+    fn the_strip_is_today_and_only_when_it_was_read() {
+        let c = cfg();
+        let mut s = snap();
+        s.events.push(Event {
+            uid: "o".into(),
+            title: "Overlap".into(),
+            start: at("14:30"),
+            end: at("16:00"),
+            ..Default::default()
+        });
+        let strip = |s: &Snapshot| fresh(s, &c, at("12:30")).strip;
+        // 08:00 to 18:00; overlapping meetings are one block.
+        assert_eq!(
+            strip(&s),
+            Some(Strip {
+                now: 0.45,
+                events: vec![[0.5, 0.525], [0.6, 0.8]],
+                next: Some([0.5, 0.525]),
+                focus: None,
+            })
+        );
+        s.window = Some((at("00:00") - 86400, at("00:00")));
+        assert_eq!(strip(&s), None);
+        assert_eq!(strip(&Snapshot::default()), None);
     }
 
     #[test]

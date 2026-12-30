@@ -398,6 +398,27 @@ fn resolve_zones(zones: &[Zone]) -> Vec<(Tz, String)> {
 }
 
 impl Config {
+    /// Looks at the system zone again when `clock.zone` is empty (a trip,
+    /// `timedatectl set-timezone`), and says whether times are now shown in
+    /// another one. A zone that cannot be told keeps the last.
+    pub fn recheck_zone(&mut self) -> bool {
+        self.take_zone(system_zone())
+    }
+
+    fn take_zone(&mut self, system: Option<Tz>) -> bool {
+        // One `clock.zone` names is not the system's to change.
+        if self.clock.zone.parse::<Tz>().is_ok() {
+            return false;
+        }
+        match system {
+            Some(z) if z != self.local_zone() => {
+                self.zone_cache.local = Some(z);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn cache_zones(&mut self) {
         self.zone_cache.local = Some(resolve_local_zone(&self.clock.zone));
         self.zone_cache.zones = Some(resolve_zones(&self.clock.zones));
@@ -586,6 +607,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_zone_is_followed_only_when_none_is_set() {
+        use chrono_tz::{America::Chicago, Asia::Tokyo};
+        let mut c = Config::parse("").unwrap();
+        c.zone_cache.local = Some(Chicago);
+        assert!(c.take_zone(Some(Tokyo)));
+        assert_eq!(c.local_zone(), Tokyo);
+        assert!(!c.take_zone(Some(Tokyo)));
+        // The link is gone for a moment while it is replaced.
+        assert!(!c.take_zone(None));
+        assert_eq!(c.local_zone(), Tokyo);
+        let mut c = Config::parse("[clock]\nzone = \"America/Chicago\"").unwrap();
+        assert!(!c.take_zone(Some(Tokyo)));
+        assert_eq!(c.local_zone(), Chicago);
+    }
 
     #[test]
     fn empty_is_default() {

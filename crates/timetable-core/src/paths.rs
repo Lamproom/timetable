@@ -215,6 +215,11 @@ pub fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// The meetings Join opened, so a restart does not call for them again.
+pub fn joined_file() -> PathBuf {
+    state_dir().join("joined.json")
+}
+
 /// Waybar's config directory.
 pub fn waybar_dir() -> PathBuf {
     xdg_config().join("waybar")

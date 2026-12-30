@@ -178,6 +178,24 @@ impl Incoming {
     }
 }
 
+/// Another daemon holds the lock.
+#[derive(Debug)]
+pub struct AlreadyRunning(String);
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a Timetable daemon is already running ({})", self.0)
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// The exit status of a daemon that is not needed: another one runs, or
+/// nothing uses this one (EX_TEMPFAIL).
+/// `packaging/systemd/timetable.service` names it in
+/// `RestartPreventExitStatus`.
+pub const ALREADY_RUNNING: i32 = 75;
+
 /// Two daemons started at once (one per bar) must not both bind: the second
 /// would take the first one's socket.
 #[cfg(unix)]
@@ -189,10 +207,7 @@ fn lock(path: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(crate::paths::lock_path())?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(anyhow!(
-            "a Timetable daemon is already running ({})",
-            path.display()
-        ));
+        return Err(AlreadyRunning(path.display().to_string()).into());
     }
     Ok(lock)
 }
@@ -207,7 +222,7 @@ fn lock(path: &Path) -> Result<std::fs::File> {
         .write(true)
         .share_mode(0)
         .open(crate::paths::lock_path())
-        .map_err(|_| anyhow!("a Timetable daemon is already running ({})", path.display()))
+        .map_err(|_| AlreadyRunning(path.display().to_string()).into())
 }
 
 #[cfg(windows)]

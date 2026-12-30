@@ -10,10 +10,10 @@ use timetable_core::text::countdown;
 use timetable_core::{agenda, expand, fetch, links, now_secs, paths, quiet};
 
 const HELP: &str = "\
-timetable: your calendar in the waybar clock
+timetable: your calendar in the bar's clock
 
 Usage:
-  timetable bar                     the waybar module (prints JSON lines)
+  timetable bar                     the lamp for Gantry or waybar (JSON lines)
   timetable toggle [--center] [--month]
                                     open or close the drawer from the clicked clock;
                                     --month opens it on the month
@@ -233,6 +233,10 @@ fn ensure_daemon() -> Result<()> {
         return Ok(());
     }
     let exe = exe()?;
+    #[cfg(target_os = "linux")]
+    if start_unit(&exe) {
+        return Ok(());
+    }
     let log = paths::daemon_log();
     paths::rotate_log(&log, paths::MAX_LOG_BYTES);
     let out = paths::open_log(&log)?;
@@ -241,8 +245,9 @@ fn ensure_daemon() -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
-    // Its own session, so restarting the bar does not take the daemon with
-    // it.
+    // Its own session, so what ends the bar's (a closed terminal) does not
+    // end the daemon. A service's cgroup is not left this way: that is what
+    // the unit is for.
     timetable_core::sys::detach(&mut cmd);
     let mut child = cmd.spawn()?;
     let mut exited = false;
@@ -266,6 +271,24 @@ fn ensure_daemon() -> Result<()> {
         let _ = child.wait();
     }
     Err(anyhow!("the daemon did not start; see {}", log.display()))
+}
+
+/// Has systemd start the daemon when the user enabled its unit. Started here
+/// instead, it would belong to whatever runs the bar, and restarting Gantry's
+/// or waybar's service would stop it. False when there is no such unit or it
+/// did not come up.
+#[cfg(target_os = "linux")]
+fn start_unit(exe: &std::path::Path) -> bool {
+    const UNIT: &str = "timetable.service";
+    // The unit runs the packaged binary, on the real socket.
+    std::env::var_os("TIMETABLE_RUNTIME_DIR").is_none_or(|v| v.is_empty())
+        && exe == std::path::Path::new("/usr/bin/timetable")
+        && bar_anchor::systemd::owns(UNIT)
+        && bar_anchor::systemd::start(UNIT)
+        && (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            timetable_core::transport::daemon_alive()
+        })
 }
 
 /// Stops the daemon and the drawer and starts the installed ones: after an
@@ -303,6 +326,15 @@ fn running_version() -> Option<String> {
         .version
 }
 
+/// Gantry is a Linux bar, and bar-anchor only looks for it on Unix.
+fn gantry_running() -> bool {
+    #[cfg(unix)]
+    let running = bar_anchor::gantry::running();
+    #[cfg(not(unix))]
+    let running = false;
+    running
+}
+
 fn open(toggle: bool, args: &Args) -> Result<i32> {
     if !cfg!(target_os = "linux") {
         return Err(anyhow!(
@@ -312,9 +344,15 @@ fn open(toggle: bool, args: &Args) -> Result<i32> {
     }
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the clock.
-    let hint = timetable_core::waybar::load_layout()
-        .unwrap_or_default()
-        .hint();
+    // A waybar config left behind says nothing about Gantry, whose own
+    // `bar_anchor::anchor` reads.
+    let hint = if gantry_running() {
+        bar_anchor::BarHint::default()
+    } else {
+        timetable_core::waybar::load_layout()
+            .unwrap_or_default()
+            .hint()
+    };
     let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, args.flag("--center"));
     let view = args.flag("--month").then_some(OpenView::Month);
     ensure_daemon()?;
@@ -570,22 +608,28 @@ fn agenda_cmd(days: u32, json: bool) -> Result<i32> {
         let Some(day) = today.checked_add_days(chrono::Days::new(i as u64)) else {
             break;
         };
-        shown.push((day, agenda::on_day(&s.events, day, zone)));
+        let next = day.succ_opt().unwrap_or(day);
+        let read = s.covers(expand::midnight(day, zone), expand::midnight(next, zone));
+        shown.push((day, agenda::on_day(&s.events, day, zone), read));
     }
     if json {
         let v: Vec<serde_json::Value> = shown
             .iter()
-            .map(|(d, evs)| serde_json::json!({ "date": d.to_string(), "events": evs }))
+            .map(|(d, evs, read)| {
+                serde_json::json!({ "date": d.to_string(), "events": evs, "read": read })
+            })
             .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(0);
     }
-    for (i, (day, evs)) in shown.iter().enumerate() {
+    for (i, (day, evs, read)) in shown.iter().enumerate() {
         if i > 0 {
             println!();
         }
         println!("{}", day.format("%a %b %-d"));
-        if evs.is_empty() {
+        if !read {
+            println!("  not read yet");
+        } else if evs.is_empty() {
             println!("  nothing");
         }
         for e in evs {
@@ -613,7 +657,7 @@ fn agenda_cmd(days: u32, json: bool) -> Result<i32> {
             println!("{mark} {when}  {}{kind}{note}", e.title_or_default());
         }
     }
-    println!("\n{}", crate::bar::freshness(&s, &cfg, n));
+    println!("\n{}", crate::bar::freshness(&s, n));
     Ok(0)
 }
 
@@ -635,7 +679,7 @@ fn status(json: bool) -> Result<i32> {
     let st = crate::bar::status(&s, &cfg, n);
     println!("{:<10}{}", "state", st.state.as_str());
     println!("{:<10}{}", "calendar", s.source.as_str());
-    println!("{:<10}{}", "agenda", crate::bar::freshness(&s, &cfg, n));
+    println!("{:<10}{}", "agenda", crate::bar::freshness(&s, n));
     println!("{:<10}{} events in the window", "events", s.events.len());
     println!("{:<10}{}", "zones", crate::bar::zones_line(&cfg, n));
     if let Some(f) = s.focus.filter(|f| f.running(n)) {
@@ -859,6 +903,14 @@ fn doctor() -> Result<i32> {
     for (i, af) in cfg.calendar.away_feeds.iter().enumerate() {
         let label = format!("away feed {}", i + 1);
         let src = fetch::source_of(&af.file, &af.url, &af.url_command);
+        if fetch::source(&cfg) == Source::None {
+            d.check(
+                Some(false),
+                &label,
+                "not read: [calendar] has no calendar of its own (set url_command, url or file)",
+            );
+            continue;
+        }
         match fetch::locate_feed(&af.file, &af.url, &af.url_command) {
             Ok(loc) => {
                 let what = describe_location(&loc, src);
@@ -917,17 +969,28 @@ fn doctor() -> Result<i32> {
         for w in &s.warnings {
             d.check(None, "calendar", w);
         }
-        let ok =
-            s.source == Source::None || (s.fetched_at.is_some() && !crate::bar::stale(&s, &cfg, n));
+        let ok = s.source == Source::None
+            || (s.fetched_at.is_some() && s.error.is_none() && !crate::bar::stale(&s, &cfg, n));
         d.check(
             Some(ok),
             "agenda",
             &format!(
                 "{} ({} events in the window)",
-                crate::bar::freshness(&s, &cfg, n),
+                crate::bar::freshness(&s, n),
                 s.events.len()
             ),
         );
+        if s.reads + s.unchanged > 0 {
+            d.check(
+                None,
+                "reads",
+                &format!(
+                    "{} since the daemon started, {} answered \"not modified\"",
+                    s.reads + s.unchanged,
+                    s.unchanged
+                ),
+            );
+        }
     }
     if cfg!(target_os = "linux") {
         match bar_anchor::compositor() {
@@ -999,6 +1062,12 @@ fn doctor() -> Result<i32> {
         );
         check_opener(&mut d, &cfg);
         match timetable_core::waybar::config_path() {
+            // A waybar config left behind says nothing about Gantry.
+            _ if gantry_running() => d.check(
+                Some(true),
+                "bar",
+                "Gantry is running; `gantry doctor` says which lamps it has",
+            ),
             Some(p) => {
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
                 let has = text.contains("timetable bar");
@@ -1016,7 +1085,7 @@ fn doctor() -> Result<i32> {
                     ),
                 );
             }
-            None => d.check(None, "waybar config", "not found"),
+            None => d.check(None, "bar", "no Gantry running and no waybar config found"),
         }
         check_board(&mut d);
     } else {

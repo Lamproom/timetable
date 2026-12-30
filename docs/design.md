@@ -16,7 +16,7 @@ the spec.
    before the next event.
 4. **The address is a secret.** The secret iCal address never leaves the
    daemon's memory.
-5. **Cheap.** A redraw a minute, a read every 5 minutes, nothing in between.
+5. **Cheap.** A redraw a minute, a read every 5 to 30 minutes, nothing in between.
 
 ## Non-goals
 
@@ -35,19 +35,19 @@ the spec.
 
 ```mermaid
 flowchart LR
-  G["iCal feed (https or file)"] -- "every 5 min, own thread" --> D["timetable daemon"]
+  G["iCal feed (https or file)"] -- "every 5 to 30 min, own thread" --> D["timetable daemon"]
   K["url_command (broker get)"] -. "at start, on 401/403/404/410, on refresh" .-> D
   D <-- "local socket, JSON lines" --> B["timetable-board (GTK4 layer-shell)"]
-  D -- socket --> W["timetable bar<br/>waybar custom module"]
+  D -- socket --> W["timetable bar<br/>Gantry or waybar"]
   D <-- socket --> C["timetable CLI"]
-  D -- "notify-send" --> N["swaync"]
-  D -- "dispatch hl.dsp.focus" --> H["Hyprland IPC"]
+  D -- "D-Bus notification" --> N["Telegraph, swaync"]
+  D -- "switch workspace" --> H["Hyprland, Niri or sway IPC"]
   C -. "anchor from" .-> H
 ```
 
 | Crate | Role |
 |---|---|
-| [`bar-anchor`](https://github.com/Lamproom/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
+| [`bar-anchor`](https://github.com/Lamproom/bar-anchor) | Anchoring and panel placement, shared by the Lamproom apps and pinned by tag in the root `Cargo.toml`. |
 | `timetable-core` | The model, the iCal reader, recurrence, links, agenda logic, fetching, config, protocol and the waybar reader. Pure where it can be. |
 | `timetable` | The `timetable` binary: daemon, CLI, waybar module, Join and notifications. |
 | `timetable-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `timetable`, holds the keyboard while open (`bar_anchor::outside`). |
@@ -62,6 +62,7 @@ flowchart LR
 | Running focus block | `$XDG_STATE_HOME/timetable/focus.json` | `TIMETABLE_STATE_DIR` |
 | Quiet state / away override | `$XDG_STATE_HOME/timetable/quiet.json` | `TIMETABLE_STATE_DIR` |
 | Reminders sent | `$XDG_STATE_HOME/timetable/reminded.json` | `TIMETABLE_STATE_DIR` |
+| Meetings joined | `$XDG_STATE_HOME/timetable/joined.json` | `TIMETABLE_STATE_DIR` |
 | Drawer's day view | `$XDG_STATE_HOME/timetable/view` (`strip` or `timeline`) | `TIMETABLE_STATE_DIR` |
 | Logs | `$XDG_STATE_HOME/timetable/daemon.log`, `board.log` | `TIMETABLE_STATE_DIR` |
 | Last good agenda | `$XDG_CACHE_HOME/timetable/agenda.json` | `TIMETABLE_CACHE_DIR` |
@@ -71,13 +72,26 @@ flowchart LR
 The runtime directory is mode 0700, the socket 0600, the logs 0600, and the
 state and cache files are written 0600 through a temporary file. The daemon holds an
 `flock` on the lock file for its lifetime: two bars (one per monitor) start
-`timetable bar` at the same moment, and the loser exits instead of
-unlinking the winner's socket. A daemon whose socket file is gone or is
+`timetable bar` at the same moment, and the loser exits (status 75) instead
+of unlinking the winner's socket. A daemon whose socket file is gone or is
 another one (the runtime directory was cleaned) cannot be reached: it exits
 within 2 seconds and the bar starts a new one. The cache holds expanded events (titles,
-times, links) and when they were read, never the address; it is used at
-start when it is under a week old, so the bar has an agenda before the
-first read finishes.
+times, links), the window they cover, when they were read and a hash of the
+settings that say which calendar it is, never the address; it is used at
+start when it is under a week old and that calendar is still the one
+configured, so the bar has an agenda before the first read finishes. Away
+events in it stand until their feed is read again.
+
+### The daemon's life
+
+`timetable bar` starts the daemon when none answers. Then it belongs to
+whatever runs the bar, and restarting that service stops it. The packaged
+`timetable.service` (`packaging/systemd`, part of `graphical-session.target`)
+owns it instead: when the unit is enabled or running, the installed binary
+starts the daemon through systemd. The unit restarts it after a crash and
+after `timetable restart`, except on status 75: another daemon holds the
+lock, or this one ended for want of use. A daemon with no calendar, no bar
+and no drawer ends after an hour, so one left by a test does not stay.
 
 On Windows the config is under `%APPDATA%\timetable`; state, cache and the
 runtime directory are `state`, `cache` and `run` under
@@ -105,8 +119,16 @@ minute to half an hour, since the command may ask for a password.
 
 The fetcher thread reads the feed with ureq and rustls (gzip accepted),
 `calendar.timeout` seconds, at most 96 MB once unpacked, every
-`calendar.refresh` minutes, or every minute while reads are failing. An
-answer counts only when it is a whole calendar (`ical::decode`): it opens
+`calendar.refresh` minutes, or every minute while reads are failing. A
+server that answers a conditional request with "not modified" costs
+nothing; Google always sends the whole feed, so `calendar.refresh` holds
+only while an answer can matter: on weekdays from an hour before `day.start`
+to `day.end`, with a meeting running or within 2 hours, and while the
+drawer is open. Otherwise, and while quiet, reads are 30 minutes apart (or
+`calendar.refresh`, if longer). A `calendar.file` is always read at
+`calendar.refresh`. The wait follows the wall clock, so a machine that slept
+reads when it wakes. An away feed is read every 30 minutes, with a wait of
+its own when it fails. An answer counts only when it is a whole calendar (`ical::decode`): it opens
 with `BEGIN:VCALENDAR` and every one is closed. A sign-in page, an empty
 body, a download cut short or a file caught half written is a failed read.
 A failed read keeps the previous agenda and records the error; errors never
@@ -275,17 +297,29 @@ a word boundary. All-day events never set a state.
 
 A meeting Join opened is never `soon` or `now`: joined early it counts
 down calmly as `next`, and from its start it is `in`. The daemon keeps the
-joined keys (`uid@start`) in memory, pruned a day after the start, so a
-restart forgets them.
+joined keys (`uid@start`) in `joined.json`, pruned a day after the start.
 
 The class is a list: the state, `away` with an automatic `quiet` state,
 `pulse` with `now`, `config-error` when
 the config file cannot be read (the tooltip says why), and `stale` when the
-agenda is older than three refresh intervals (at least 15 minutes), which
-also puts the dim `icon_offline` before the clock. `alt` is the state. The
+agenda is older than it should be, which also puts the dim `icon_offline`
+before the clock: three refresh intervals and at least 15 minutes when
+reads are failing, at least 45 when none has failed. A failing read shows
+in the tooltip from the first one ("now failing: ..."). `alt` is the state. The
 tooltip lists what is left today, a running focus block, the zones
 (`Chicago 12:50 CST · EET 20:50 · GMT 18:50`) and the agenda's age or the
 last error. Text and tooltip are escaped for Pango markup.
+
+A line may also carry `strip`, the day Gantry draws beside the clock: `now`,
+`events` (meetings, overlapping ones as one block), `next` and `focus`, as
+fractions of `day.start` to `day.end`. It is left out until the calendar
+was read; waybar ignores it.
+
+Colors are by meaning, the same in the bar and the drawer: `now` red,
+`soon` amber, `next` and `in` frost, `focus` and `own` green, `away` violet,
+`stale` orange, `config-error` yellow. A clock with nothing to say (`free`)
+is violet in the bar, as the local clock is in the drawer; green there
+marks free time, not the clock.
 
 ## Join
 
@@ -302,13 +336,17 @@ meeting without a link, Join says so instead of opening one hours away.
 
 The daemon closes the drawer first if it is open (while a layer surface
 holds the keyboard exclusively, Hyprland keeps its workspace focused and
-undoes the switch) and waits 450 ms. Then, when `join.workspace` is set
-and Hyprland's socket exists, it writes `dispatch <join.dispatch>` to
-Hyprland's IPC socket, with `{workspace}` replaced by the workspace (bare
+undoes the switch) and waits until it says its surface is gone
+(`board_hidden`), 450 ms at most. Then, when `join.workspace` is set, it
+switches to it through bar-anchor: on Niri and sway by the workspace's
+number or name, on Hyprland by writing `dispatch <join.dispatch>` to its
+IPC socket, with `{workspace}` replaced by the workspace (bare
 when it is a number, a quoted Lua string otherwise); the default is the
 Lua config's `hl.dsp.focus({ workspace = 2 })`. Last it runs
-`sh -c '<join.opener> "$1"' timetable <link>` detached and marks the event
-joined (see the bar). `--dry-run` only reports the event and link.
+`sh -c '<join.opener> "$1"' timetable <link>` detached. An opener that
+fails within 300 ms is an error, shown in the drawer or as a "Could not
+join" notification when a reminder's button asked; otherwise the event is
+marked joined (see the bar). `--dry-run` only reports the event and link.
 
 ## Editing in Google Calendar
 
@@ -358,7 +396,7 @@ marked `away` and `own` with UIDs prefixed `away-<index>:` so they never
 collide with the primary calendar or open a wrong Google Calendar event
 page (clicking opens that day instead). A failed read on an away feed
 keeps its previously matched events and reports a warning so a transient
-blip does not un-quiet an active vacation. `timetable doctor` checks
+blip does not un-quiet an active vacation, across a restart too. `timetable doctor` checks
 each away feed's location without printing its address.
 
 `timetable quiet [on|off|auto|toggle|status] [--for SPAN | --until WHEN]`
@@ -366,7 +404,8 @@ sets manual quiet or overrides an active away event. State persists in
 `quiet.json` as `{"mode":"on","until":...}` or
 `{"mode":"override","until":...}`; `auto` removes the file. Turning
 quiet off while an away event runs stores an override until that event
-ends or local midnight, whichever comes first. Expired deadlines revert
+ends or local midnight, whichever comes first; `toggle` takes a running
+override back (`auto`) rather than muting with no end. Expired deadlines revert
 to `auto`.
 
 In the drawer, the header **Quiet** button (and `q`) toggles an inline
@@ -398,27 +437,31 @@ than 2 minutes ago (the machine slept) ends silently.
 
 For every timed occurrence and every `reminders.minutes` value (5 and 1),
 a reminder is due from `start - minutes` for 90 seconds. Each wake sends
-the due ones not sent yet with `notify-send --app-name=Timetable
---urgency=normal`: "Standup in 5 min", "13:00 to 13:15 · Zoom", and a Join
-button when the event has a link. The text comes from invitations: it
-follows `--`, so a title is never read as an option, and the body is
-escaped, so it is never markup. More than 5 due at once share one
+the due ones not sent yet to `org.freedesktop.Notifications` over D-Bus, at
+normal urgency: "Standup in 5 min", "13:00 to 13:15 · Zoom", and a Join
+button when the event has a link. `notify-send` is the fallback when that
+fails. The text comes from invitations: for `notify-send` it follows `--`,
+so a title is never read as an option, and the body is escaped, so it is
+never markup. One that nothing could show (no notification service yet) is
+tried again every 15 seconds while it is due. More than 5 due at once share one
 notification after the fifth. Sent keys (`uid@start#minutes`) go to
 `reminded.json` and are pruned a day after the event, so a restart never
 repeats one. A reminder missed by more than 90 seconds (the machine slept
 or the daemon was down) is skipped, not sent late. Urgency stays normal so
-swaync's do not disturb applies. A meeting already joined gets no more
+Telegraph's or swaync's do not disturb applies. A meeting already joined gets no more
 reminders, and your own time gets none.
 
 ## Anchoring and the drawer
 
-As in Tannoy: `timetable toggle` asks Hyprland's IPC socket for the cursor,
-its monitor and the bar's layer surface (`bar.namespace`) while the cursor
-is still on the clock, and sends the `Anchor` with the request. The drawer
+As in Tannoy: `timetable toggle` asks bar-anchor where the clock is and
+sends the `Anchor` with the request. Gantry says itself which lamp was
+clicked, on any compositor. Under waybar Hyprland's IPC socket gives the
+cursor, its monitor and the bar's layer surface (`bar.namespace`) while the
+cursor is still on the clock. The drawer
 covers the monitor with a transparent overlay surface, places the panel
 next to the bar centered on the click (`bar_anchor::place`), and unfolds it
 out of the click point from the bar's side (`bar_anchor::drawer`, the same
-motion in every drawer; nothing is drawn scaled). Without Hyprland, or with `--center`, it opens
+motion in every drawer; nothing is drawn scaled). With neither, or with `--center`, it opens
 centered.
 
 `Esc` closes the drawer. So does a click anywhere outside the panel, on any
@@ -536,15 +579,18 @@ span pushed out by newer ones is asked for again; a failed request shows as
 such and is not repeated until the next read. An event in both is taken
 from the snapshot. Children are
 placed at fractions of the space they get (`canvas.rs`), so the day fills
-any width. Copy link uses the Wayland clipboard; the drawer stays
-resident, so the copy survives it closing.
+any width. Copy link uses the Wayland clipboard, which the copying process
+serves: the drawer's process ends after 10 minutes closed, but not while
+its link is still what was copied last.
 
 ## Theme
 
 The drawer wears the look every drawer in the family shares
 (`bar_anchor::look`): its palette as `@ba_` color tokens and a base
 stylesheet for the panel, the header, buttons, the notice, the footer and
-scrollbars. It no longer follows waybar's colors or font. Timetable's
+scrollbars. It no longer follows waybar's colors or font. Text is never under 10.5 px, and with
+bar-anchor's larger text the strip, the ribbons and the month's cells grow
+with it. Timetable's
 `style.css` adds only its own widgets, in those tokens, with state colors by
 meaning: free time and focus `go`, a meeting coming or under way `frost`,
 one about to start and the next one `caution`, one starting now and the now
@@ -598,6 +644,7 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 {"cmd":"show","anchor":null}
 {"cmd":"hide"}
 {"cmd":"board_visible","visible":true}
+{"cmd":"board_hidden"}
 {"cmd":"join","key":null,"dry_run":false}
 {"cmd":"open","key":"<uid>@1794411000","dry_run":false}
 {"cmd":"refresh"}
@@ -617,17 +664,21 @@ SIGTERM or SIGINT, gives Hyprland's mouse binds back first
 `toggle` and `show` take an optional `"view":"day"` or `"view":"month"`,
 passed on to the drawer in its `show` and `toggle` events.
 
+`board_hidden` says the drawer's surface is gone, after its close motion;
+`board_visible` with `false` comes when that starts.
+
 `range` expands the last read of the calendar for `[from, to)`, at most 100
 days, and replies with `events` (shaped as in the snapshot, own time
 marked). The daemon keeps the parsed feed in memory for this, never on
 disk; it copies the feed's handle and the config under the lock and expands
 without it. Before the first read (started from the cache) it answers with
-what the agenda holds.
+what the agenda holds, and with an error for days outside it: those were
+not read, which is not the same as empty.
 
 Replies are `{"ok":true}` with optional `snapshot`, `version`, `message`
 (what a command did) or `error`. A `board` subscription receives
 `{"event":"snapshot","snapshot":{...}}` whenever the snapshot changes
-(ignoring its times), plus `show`, `toggle`, `hide` and `quit` events. The
+(ignoring its times) and after every read, plus `show`, `toggle`, `hide` and `quit` events. The
 drawer keeps its subscription through `bar_anchor::link`: it reconnects
 every 800 ms while the daemon is away, skips a line it cannot read (a newer
 daemon's event) instead of dropping the link, and on reconnecting sends
@@ -646,7 +697,9 @@ The snapshot (`timetable status --json`) is `version`, `now`, `source`
 the last five left out when not set), `fetched_at`,
 `attempted_at`, `error`, `cached`, `focus`, `quiet` (left out when
 `auto`), `joined` (the keys of events
-Join opened, left out when empty), `config_error`, `warnings` (left out
+Join opened, left out when empty), `window` (`[from, to)`, what `events`
+covers), `revision` (goes up when a read changed something), `reads` and
+`unchanged` (whole downloads, and "not modified" answers), `config_error`, `warnings` (left out
 when empty), `google`, `fetching_since` (while a read is under way) and
 `ticked_at` (the ticker's last wake). `doctor` reads the last two to tell a
 daemon that is stuck from one with nothing to do. Times are
@@ -660,7 +713,7 @@ Unix seconds. It never contains the address.
 | `calendar.url` | `""` | The address itself |
 | `calendar.file` | `""` | A local `.ics` file; wins over the other two |
 | `calendar.owner` | `""` | Your address, for declines; derived when empty |
-| `calendar.refresh` | `5` | Minutes between reads |
+| `calendar.refresh` | `5` | Minutes between reads; 30 when nothing is near (see Reading the calendar) |
 | `calendar.timeout` | `60` | Seconds one read may take |
 | `calendar.past_days` | `1` | Days back in the agenda |
 | `calendar.future_days` | `14` | Days ahead in the agenda |
@@ -669,7 +722,7 @@ Unix seconds. It never contains the address.
 | `calendar.away_feeds` | `[]` | Extra calendars `[{ url_command \| url \| file, match = [...] }]` watched only for matching away events (external organizers allowed); non-matching events stay hidden |
 | `calendar.week_start` | `"sunday"` | The month's first column: `sunday` or `monday` |
 | `clock.format` | `"%a %b %-d  %H:%M"` | The bar clock, chrono strftime |
-| `clock.zone` | `""` | Your IANA zone; empty reads `TZ`, then `/etc/localtime` |
+| `clock.zone` | `""` | Your IANA zone; empty reads `TZ`, then `/etc/localtime`, and follows it when it changes |
 | `clock.zones` | Chicago, EET, GMT | `[{ zone, label }]` for the drawer and tooltip |
 | `bar.max_chars` | `24` | Longest event title in the bar |
 | `bar.next_minutes` | `60` | `next` within this |
@@ -685,7 +738,7 @@ Unix seconds. It never contains the address.
 | `bar.icon_own` | `"\U000F032A"` | Before `own` text |
 | `bar.icon_quiet` | `"\U000F009B"` | Before `quiet` and away text |
 | `bar.icon_offline` | `"\U000F0164"` | Dim, before the clock when offline or stale |
-| `bar.namespace` | `"waybar"` | The bar's layer-shell namespace |
+| `bar.namespace` | `"waybar"` | Waybar's layer-shell namespace |
 | `join.workspace` | `"2"` | Workspace to switch to; empty stays put |
 | `join.dispatch` | `"hl.dsp.focus({ workspace = {workspace} })"` | Hyprland dispatch |
 | `join.opener` | `"xdg-open"` (`"open"` on macOS, `"rundll32 url.dll,FileProtocolHandler"` on Windows) | Opens the link, its last argument; also opens events in Google Calendar |
@@ -716,10 +769,12 @@ change to `[calendar]` or `clock.zone` reads the calendar again.
 
 Every command refuses a flag it does not know, and `--help` anywhere prints
 the help and does nothing else. `agenda --days` takes 1 to
-`calendar.future_days` + 1, and fails when the calendar was never read.
+`calendar.future_days` + 1, and fails when the calendar was never read; a
+day outside what was read says "not read yet" (`"read": false` in `--json`).
 `doctor` exits 1 when anything it checks fails: the config, the calendar,
 the daemon (its version, its clock, a read that hangs), the agenda,
-`notify-send`, the program `join.opener` runs, the waybar config, and
+notifications, the program `join.opener` runs, the bar (Gantry, or the
+waybar config), and
 whether `timetable-board` starts and is the same version.
 
 ## Keyboard
