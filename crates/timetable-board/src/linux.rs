@@ -28,7 +28,11 @@ pub fn main() -> glib::ExitCode {
         let drawers = boot::join_drawers_when("timetable", drawer.open_flag(), &tx, || {
             Msg::OtherDrawerOpened
         });
-        drawer.enable_idle_exit(app, std::time::Duration::from_secs(600), || true);
+        drawer.enable_idle_exit(app, std::time::Duration::from_secs(600), || {
+            // A copied link is this process's to hand over: it stays while
+            // nothing else was copied.
+            !gtk::gdk::Display::default().is_some_and(|d| d.clipboard().is_local())
+        });
         {
             let (drawer, app) = (drawer.clone(), app.clone());
             boot::on_terminate(move || drawer.quit(&app));

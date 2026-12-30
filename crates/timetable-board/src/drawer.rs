@@ -8,10 +8,12 @@
 //! the day view shows is the day the month outlines.
 
 use crate::canvas::{Axis, Canvas, Place};
+use bar_anchor::config::Scale;
 use bar_anchor::drawer::{self as shell, Close, Opening, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
+use bar_anchor::kit;
 use bar_anchor::link::Link;
-use bar_anchor::widgets::{clear, label, wrapped, Footer, Header, Notice, Status, Tabs, Tone};
+use bar_anchor::widgets::{clear, label, wrapped, Header, Notice, Status, Tabs, Tone};
 use bar_anchor::Anchor;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use chrono_tz::Tz;
@@ -49,6 +51,7 @@ pub enum Msg {
 }
 
 // The strip, top to bottom: the now tag, the event lanes, the hour ticks.
+// Pixels at the default scale; `Drawer::scale` stretches them with the text.
 const TAG_H: f64 = 15.0;
 const LANE_H: f64 = 24.0;
 const TICK_H: f64 = 14.0;
@@ -372,6 +375,7 @@ fn set_class(w: &impl IsA<gtk::Widget>, class: &str, on: bool) {
 
 #[derive(Clone, PartialEq, Eq)]
 struct DaySig {
+    large: u32,
     view: View,
     offset: i64,
     minute: i64,
@@ -387,6 +391,7 @@ struct DaySig {
 
 #[derive(Clone, PartialEq, Eq)]
 struct MonthSig {
+    large: u32,
     year: i32,
     month: u32,
     today: NaiveDate,
@@ -485,7 +490,8 @@ pub struct Drawer {
     focus_count: gtk::Label,
     focus_text: gtk::Label,
     focus_btn: gtk::Button,
-    footer: Footer,
+    footer: gtk::Box,
+    hints_sig: RefCell<Vec<(String, String)>>,
 
     month: gtk::Box,
     month_name: gtk::Label,
@@ -682,7 +688,8 @@ impl Drawer {
         focus_card.append(&focus_text);
         focus_card.append(&fbtns);
 
-        let footer = Footer::new();
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        footer.add_css_class("footer");
 
         // ---- the month
         let m_prev_year = button("\u{ab}", "The year before (Shift+PgUp)");
@@ -775,7 +782,7 @@ impl Drawer {
         scroll.set_vexpand(true);
         scroll.set_child(Some(&middle));
         panel.append(&scroll);
-        panel.append(footer.widget());
+        panel.append(&footer);
 
         // The width is set again as it opens, from `drawer.width` and the
         // monitor it opens on.
@@ -857,6 +864,7 @@ impl Drawer {
             focus_text,
             focus_btn,
             footer,
+            hints_sig: RefCell::new(vec![]),
             month,
             month_name,
             month_aside,
@@ -1037,15 +1045,19 @@ impl Drawer {
     /// outside it, and whether that month is there.
     fn events_in(&self, s: &Snapshot, span: Span, month: NaiveDate) -> (Vec<Event>, Loaded) {
         let (window, grid) = {
+            // What was read, not what should have been by today.
             let cfg = self.cfg.borrow();
             let zone = cfg.local_zone();
             (
-                expand::window(
-                    timetable_core::now_secs(),
-                    zone,
-                    cfg.calendar.past_days,
-                    cfg.calendar.future_days,
-                ),
+                s.window.unwrap_or_else(|| {
+                    // A daemon from before 0.8 does not say.
+                    expand::window(
+                        timetable_core::now_secs(),
+                        zone,
+                        cfg.calendar.past_days,
+                        cfg.calendar.future_days,
+                    )
+                }),
                 agenda::grid_span(month, cfg.week_start(), zone),
             )
         };
@@ -1132,6 +1144,11 @@ impl Drawer {
                 *d.day_sig.borrow_mut() = None;
                 d.render_dirty.set(true);
             }
+        });
+        // The keyboard is given back once the surface is gone, not as it
+        // starts to go: Join switches workspace then.
+        self.shell.on_hidden(|| {
+            std::thread::spawn(|| timetable_core::protocol::request(&Request::BoardHidden));
         });
         // The daemon hears whether the drawer is open, again after it
         // restarts.
@@ -1326,8 +1343,19 @@ impl Drawer {
             Msg::Link(Link::Event(BoardEvent::Snapshot { snapshot })) => {
                 self.connected.set(true);
                 self.snap_rev.set(self.snap_rev.get().wrapping_add(1));
-                if self.ranges_for.replace(snapshot.fetched_at) != snapshot.fetched_at {
+                // Another calendar, not only another read of the same one.
+                // A daemon from before 0.8 does not count them.
+                let of = match snapshot.revision {
+                    0 => snapshot.fetched_at,
+                    r => Some(r as f64),
+                };
+                if self.ranges_for.replace(of) != of {
                     self.drop_ranges();
+                }
+                if self.cfg.borrow_mut().recheck_zone() {
+                    self.drop_ranges();
+                    self.zones_sig.borrow_mut().clear();
+                    self.clear_sigs();
                 }
                 *self.snap.borrow_mut() = Some(*snapshot);
                 *self.day_sig.borrow_mut() = None;
@@ -1350,7 +1378,18 @@ impl Drawer {
                 }
             }
             Msg::Range { span, events } => {
-                self.ranges.borrow_mut().answer(span, events);
+                let next = self.ranges.borrow_mut().answer(span, events);
+                if let Some(next) = next {
+                    self.ask(next);
+                }
+                // A month passed on the way changes nothing on screen.
+                let shown = {
+                    let cfg = self.cfg.borrow();
+                    agenda::grid_span(self.cursor(), cfg.week_start(), cfg.local_zone())
+                };
+                if span != shown {
+                    return;
+                }
                 self.range_rev.set(self.range_rev.get().wrapping_add(1));
                 *self.day_sig.borrow_mut() = None;
                 self.render_dirty.set(true);
@@ -1561,7 +1600,7 @@ impl Drawer {
         match self.mode.get() {
             OpenView::Month => {
                 self.render_month(s, &cfg, zone, now);
-                self.footer.set_hints(&[
+                self.set_hints(&[
                     ("Esc", "close"),
                     ("arrows", "move"),
                     ("Enter", "opens the day"),
@@ -1594,8 +1633,39 @@ impl Drawer {
                 if !hint.is_empty() {
                     hints.push(hint.split_once(' ').unwrap_or((hint, "")));
                 }
-                self.footer.set_hints(&hints);
+                self.set_hints(&hints);
             }
+        }
+    }
+
+    /// The keys, on a second line where the drawer is narrow or its text
+    /// large: a hint cut short says nothing.
+    fn set_hints(&self, hints: &[(&str, &str)]) {
+        let new: Vec<(String, String)> = hints
+            .iter()
+            .map(|(k, w)| (k.to_string(), w.to_string()))
+            .collect();
+        if *self.hints_sig.borrow() == new {
+            return;
+        }
+        *self.hints_sig.borrow_mut() = new;
+        clear(&self.footer);
+        let row = kit::footer_hints(hints);
+        row.set_hexpand(true);
+        row.update_property(&[gtk::accessible::Property::Label(&keys::hints(hints))]);
+        self.footer.append(&row);
+    }
+
+    /// How much larger than the default the drawer's text is, for what is
+    /// placed by pixels under it.
+    fn scale(&self) -> f64 {
+        let w = self.shell.window();
+        if w.has_css_class("scale-large") {
+            Scale::Large.factor()
+        } else if w.has_css_class("scale-comfort") {
+            Scale::Comfort.factor()
+        } else {
+            1.0
         }
     }
 
@@ -1992,6 +2062,7 @@ impl Drawer {
         let minute = now / 60;
         let ws = cfg.week_start();
         let sig = DaySig {
+            large: (self.scale() * 100.0) as u32,
             view,
             offset,
             minute,
@@ -2158,8 +2229,10 @@ impl Drawer {
         let c = &self.strip;
         c.clear();
         let n = d.lanes.iter().map(|l| l.1).max().unwrap_or(1) as f64;
-        let band = n * LANE_H;
-        c.set_size_request(-1, (TAG_H + band + 4.0 + TICK_H) as i32);
+        let k = self.scale();
+        let (tag_h, tick_h) = (TAG_H * k, TICK_H * k);
+        let band = n * LANE_H * k;
+        c.set_size_request(-1, (tag_h + band + 4.0 + tick_h) as i32);
         let step = if (d.s1 - d.s0) / 3600 > 14 { 2 } else { 1 };
         for t in d.hours() {
             c.put(
@@ -2167,7 +2240,7 @@ impl Drawer {
                 Place {
                     x: Axis::centered(d.f(t)),
                     y: Axis::Px {
-                        pos: TAG_H - 2.0,
+                        pos: tag_h - 2.0,
                         size: band + 4.0,
                     },
                 },
@@ -2179,8 +2252,8 @@ impl Drawer {
                     Place {
                         x: Axis::centered(d.f(t)),
                         y: Axis::Px {
-                            pos: TAG_H + band + 3.0,
-                            size: TICK_H,
+                            pos: tag_h + band + 3.0,
+                            size: tick_h,
                         },
                     },
                 );
@@ -2192,7 +2265,7 @@ impl Drawer {
                 Place {
                     x: Axis::span(d.f(a), d.f(b), 1.0),
                     y: Axis::Px {
-                        pos: TAG_H,
+                        pos: tag_h,
                         size: band,
                     },
                 },
@@ -2213,7 +2286,7 @@ impl Drawer {
                         inset: (0.0, 1.0),
                     },
                     y: Axis::Px {
-                        pos: TAG_H + lane as f64 * h,
+                        pos: tag_h + lane as f64 * h,
                         size: if group > 1 { h - 2.0 } else { h },
                     },
                 },
@@ -2225,7 +2298,7 @@ impl Drawer {
                 Place {
                     x: Axis::centered(d.f(d.now)),
                     y: Axis::Px {
-                        pos: TAG_H - 3.0,
+                        pos: tag_h - 3.0,
                         size: band + 6.0,
                     },
                 },
@@ -2236,7 +2309,7 @@ impl Drawer {
                     x: Axis::centered(d.f(d.now)),
                     y: Axis::Px {
                         pos: 0.0,
-                        size: TAG_H - 2.0,
+                        size: tag_h - 2.0,
                     },
                 },
             );
@@ -2384,6 +2457,7 @@ impl Drawer {
         let grid_has_today = today >= first_day && today <= last_day;
         let this_month = (cur.year(), cur.month()) == (today.year(), today.month());
         let sig = MonthSig {
+            large: (self.scale() * 100.0) as u32,
             year: cur.year(),
             month: cur.month(),
             today,
@@ -2494,7 +2568,7 @@ impl Drawer {
     ) -> gtk::Box {
         let cell = gtk::Box::new(gtk::Orientation::Vertical, 0);
         cell.add_css_class("cell");
-        cell.set_size_request(-1, CELL_H);
+        cell.set_size_request(-1, (f64::from(CELL_H) * self.scale()) as i32);
         for (on, class) in [
             (weekend(day), "we"),
             (day.month() != cur.month(), "out"),
@@ -2603,6 +2677,8 @@ impl Drawer {
     /// squared off where it carries on into the next or the last week.
     fn ribbons(&self, c: &Canvas, events: &[Event], week: &[NaiveDate], zone: Tz) {
         let (first, last) = (week[0], week[week.len() - 1]);
+        let k = self.scale();
+        let (rib_y, rib_h) = (RIB_Y * k, RIB_H * k);
         let mut lanes: Vec<NaiveDate> = vec![];
         for e in events.iter().filter(|e| e.all_day) {
             let a = local_date(e.start, zone);
@@ -2644,8 +2720,8 @@ impl Drawer {
                         inset: (if l { 2.0 } else { 5.0 }, if rt { 2.0 } else { 5.0 }),
                     },
                     y: Axis::Px {
-                        pos: RIB_Y + lane as f64 * RIB_H,
-                        size: RIB_H - 1.0,
+                        pos: rib_y + lane as f64 * rib_h,
+                        size: rib_h - 1.0,
                     },
                 },
             );

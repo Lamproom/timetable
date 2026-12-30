@@ -55,7 +55,7 @@
 }
 .t-label {
   color: @ba_dim;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: bold;
   letter-spacing: 1px;
 }
@@ -96,7 +96,7 @@
   background: alpha(@ba_accent, 0.32);
   border-radius: 4px;
   color: @ba_fg;
-  font-size: 10px;
+  font-size: 10.5px;
   padding: 0 5px;
 }
 .daystrip .ev.past { background: alpha(@ba_accent, 0.14); color: @ba_dim; }
@@ -127,19 +127,19 @@
   border-radius: 4px;
 }
 .daystrip .gap.focus { border-color: @ba_go; background: alpha(@ba_go, 0.1); }
-.daystrip .gap label { color: alpha(@ba_go, 0.85); font-size: 9.5px; padding: 0 4px; }
+.daystrip .gap label { color: alpha(@ba_go, 0.85); font-size: 10.5px; padding: 0 4px; }
 .daystrip .grid { background: alpha(@ba_dim, 0.14); }
 .daystrip .nowline { background: @ba_stop; }
 .daystrip .nowtag {
   background: @ba_stop;
   border-radius: 3px;
   color: @ba_ink;
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: bold;
   font-feature-settings: "tnum";
   padding: 0 3px;
 }
-.daystrip .tick { color: @ba_dim; font-size: 9px; }
+.daystrip .tick { color: @ba_dim; font-size: 10.5px; }
 
 /* The timeline view: the same day, top to bottom. */
 .timeline .ev { font-size: 10.5px; padding: 2px 6px; }
@@ -150,7 +150,7 @@
 .month .free-left { color: @ba_go; }
 .month .dow {
   color: @ba_dim;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: bold;
   letter-spacing: 1px;
   padding-left: 8px;
@@ -173,7 +173,7 @@
 /* The cursor: where Enter goes, and the day the day view shows. */
 .month .cell.sel { border-color: alpha(@ba_caution, 0.85); box-shadow: inset 0 0 0 1px alpha(@ba_caution, 0.85); }
 .month .num { font-weight: bold; font-size: 12px; font-feature-settings: "tnum"; }
-.month .free { color: @ba_go; font-size: 9.5px; }
+.month .free { color: @ba_go; font-size: 10.5px; }
 .mini { background: @ba_well; border-radius: 3px; }
 .mini .blk { background: alpha(@ba_accent, 0.6); border-radius: 2px; }
 .mini .blk.own { background: alpha(@ba_go, 0.38); }
@@ -187,7 +187,7 @@
 .rib {
   background: alpha(@ba_violet, 0.22);
   color: @ba_violet;
-  font-size: 9.5px;
+  font-size: 10.5px;
   border-radius: 4px;
   padding: 0 6px;
 }
@@ -195,7 +195,7 @@
 .rib.cont-r { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 
 /* The month in the timeline's left column. */
-.mm .h { color: @ba_dim; font-size: 9px; font-weight: bold; }
+.mm .h { color: @ba_dim; font-size: 10.5px; font-weight: bold; }
 .mm .mday { border-radius: 5px; padding: 2px 0 0 0; }
 .mm .mday:hover { background: @ba_tile_hover; }
 .mm .mday .n { font-size: 11px; font-feature-settings: "tnum"; }
@@ -250,6 +250,9 @@ window.drawer.scale-comfort .countdown { font-size: 23px; }
 window.drawer.scale-comfort .event-title { font-size: 17px; }
 window.drawer.scale-comfort .actions.view button,
 window.drawer.scale-comfort .timeline .ev { font-size: 12px; }
+window.drawer.scale-comfort .daystrip .nowtag,
+window.drawer.scale-comfort .daystrip .tick,
+window.drawer.scale-comfort .mm .h,
 window.drawer.scale-comfort .daystrip .gap label,
 window.drawer.scale-comfort .month .free,
 window.drawer.scale-comfort .rib { font-size: 11px; }
@@ -271,6 +274,9 @@ window.drawer.scale-large .countdown { font-size: 25px; }
 window.drawer.scale-large .event-title { font-size: 19px; }
 window.drawer.scale-large .actions.view button,
 window.drawer.scale-large .timeline .ev { font-size: 13px; }
+window.drawer.scale-large .daystrip .nowtag,
+window.drawer.scale-large .daystrip .tick,
+window.drawer.scale-large .mm .h,
 window.drawer.scale-large .daystrip .gap label,
 window.drawer.scale-large .month .free,
 window.drawer.scale-large .rib { font-size: 12px; }
