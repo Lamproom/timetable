@@ -429,6 +429,8 @@ pub struct Drawer {
     tx: async_channel::Sender<Msg>,
     /// The window, the panel's place and motion, and the click outside.
     shell: Rc<shell::Drawer>,
+    #[cfg(test)]
+    panel: gtk::Box,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
     /// The daemon answers.
@@ -538,7 +540,8 @@ impl Drawer {
 
         // ---- header: the lamp, the name over the day, Day | Month, the chip
         let header = Header::new("TIMETABLE");
-        let tabs = Tabs::new(&[(OpenView::Day, "Day"), (OpenView::Month, "Month")], false);
+        let tabs = Tabs::new(&[(OpenView::Day, "Day"), (OpenView::Month, "Month")], true);
+        tabs.set_compact(true);
         tabs.widget().set_valign(gtk::Align::Center);
         tabs.select(OpenView::Day);
         header
@@ -821,6 +824,8 @@ impl Drawer {
             me: RefCell::new(Weak::new()),
             tx,
             shell,
+            #[cfg(test)]
+            panel,
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
             connected: Cell::new(false),
@@ -1456,9 +1461,12 @@ impl Drawer {
             gdk::Key::Down => self.step_day(7),
             gdk::Key::Page_Up => self.step_month(-months),
             gdk::Key::Page_Down => self.step_month(months),
-            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter | gdk::Key::space
                 if p.fresh && self.mode.get() == OpenView::Month =>
             {
+                if p.is_enter() && p.yields_enter(self.shell.window()) {
+                    return glib::Propagation::Proceed;
+                }
                 self.set_mode(OpenView::Day)
             }
             gdk::Key::j => self.join(),
@@ -3058,5 +3066,74 @@ mod tests {
         });
         provider.load_from_string(&(bar_anchor::look::base_css() + APP_CSS));
         assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+    }
+
+    #[test]
+    fn stylesheet_has_no_hex_colors() {
+        assert_eq!(
+            bar_anchor::kit::has_hex_color(APP_CSS),
+            None,
+            "style.css must use only @ba_* tokens"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display (xvfb-run / broadway)"]
+    fn drawer_audit_fits_width_and_font_floor() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let ctx = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let done = Rc::new(Cell::new(false));
+            let d = done.clone();
+            glib::timeout_add_local_once(Duration::from_millis(ms), move || d.set(true));
+            while !done.get() {
+                ctx.iteration(true);
+            }
+        };
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        for (scale_name, scale, is_large) in [
+            ("default", bar_anchor::config::Scale::Default, false),
+            ("large", bar_anchor::config::Scale::Large, true),
+        ] {
+            let bcfg = bar_anchor::config::Config {
+                scale,
+                ..bar_anchor::config::Config::default()
+            };
+            let prov = gtk::CssProvider::new();
+            if is_large {
+                prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &prov,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5,
+                );
+            }
+            let (tx, _rx) = async_channel::unbounded();
+            let b = Drawer::new(&app, tx);
+            if is_large {
+                b.shell.window().add_css_class("scale-large");
+            }
+            b.shell.window().present();
+            let base_w = timetable_core::config::panel_width(b.cfg.borrow().drawer.width, 1920.0);
+            let cap = bcfg.effective_width(base_w).round() as i32;
+            let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+            for mode in [OpenView::Day, OpenView::Month] {
+                b.set_mode(mode);
+                pump(40);
+                let ctx_name = format!("{scale_name}/{mode:?}");
+                bar_anchor::kit::assert_width_fit(&b.panel, cap, &ctx_name);
+                bar_anchor::kit::assert_font_floor(&b.panel, floor, &ctx_name);
+            }
+            b.shell.window().destroy();
+            if is_large {
+                gtk::style_context_remove_provider_for_display(&display, &prov);
+            }
+        }
     }
 }

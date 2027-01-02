@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 timetable-core = { path = "../timetable-core" }
-bar-anchor.workspace = true
+bar-anchor = { workspace = true, features = ["notify"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -24,10 +24,6 @@ chrono-tz.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# Reminders as Windows toasts (Linux uses D-Bus org.freedesktop.Notifications, macOS osascript).
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "6", default-features = false, features = ["default-rt"] }
-futures-core = "0.3"
-
+# Reminders as Windows toasts (Linux uses D-Bus via bar-anchor::notify, macOS osascript).
 [target.'cfg(windows)'.dependencies]
 notify-rust = "4"

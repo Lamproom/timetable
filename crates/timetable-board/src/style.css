@@ -85,7 +85,7 @@
 
 /* `view` is also a GTK class, which paints a light background. */
 .actions.view { background: none; }
-.actions.view button { padding: 1px 9px; font-size: 0.82em; }
+.actions.view button { padding: 0.14em 0.72em 0.10em 0.72em; font-size: 0.82em; }
 
 /* ---- the day strip ---- */
 .daystrip {

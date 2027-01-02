@@ -1000,38 +1000,7 @@ fn doctor() -> Result<i32> {
         let dbus_has_owner = {
             #[cfg(target_os = "linux")]
             {
-                zbus::block_on(
-                    zbus::connection::Builder::session()
-                        .method_timeout(std::time::Duration::from_secs(2))
-                        .build(),
-                )
-                .ok()
-                .map(|conn| {
-                    let owned = zbus::block_on(conn.call_method(
-                        Some("org.freedesktop.DBus"),
-                        "/org/freedesktop/DBus",
-                        Some("org.freedesktop.DBus"),
-                        "NameHasOwner",
-                        &("org.freedesktop.Notifications",),
-                    ))
-                    .ok()
-                    .and_then(|reply| reply.body().deserialize::<bool>().ok())
-                    .unwrap_or(false);
-                    if owned {
-                        return true;
-                    }
-                    zbus::block_on(conn.call_method(
-                        Some("org.freedesktop.DBus"),
-                        "/org/freedesktop/DBus",
-                        Some("org.freedesktop.DBus"),
-                        "ListActivatableNames",
-                        &(),
-                    ))
-                    .ok()
-                    .and_then(|reply| reply.body().deserialize::<Vec<String>>().ok())
-                    .is_some_and(|names| names.iter().any(|n| n == "org.freedesktop.Notifications"))
-                })
-                .unwrap_or(false)
+                bar_anchor::notify::is_available()
             }
             #[cfg(not(target_os = "linux"))]
             {
